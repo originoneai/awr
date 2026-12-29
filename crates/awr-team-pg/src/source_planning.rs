@@ -222,6 +222,111 @@ fn map_team(err: awr_team::TeamError) -> PgError {
     }
 }
 
+// The optional wire assertion still names the authenticated account. Only the
+// live project delegation can identify the member responsible for an agent.
+async fn planning_member(tx: &Transaction<'_>, auth: &ReaderAuthority) -> PgResult<String> {
+    if !crate::delegation_auth::actor_requires_explicit_delegation(&auth.actor_kind) {
+        return Ok(auth.actor_id.clone());
+    }
+    if auth.delegation_id.is_none() {
+        return Err(PgError::Forbidden);
+    }
+    crate::delegation_auth::resolve_verified_person_id(
+        tx,
+        &auth.tenant_id,
+        &auth.access.project_id,
+        auth,
+    )
+    .await?
+    .ok_or(PgError::Forbidden)
+}
+
+// Retain the creator and the editor of this revision as separate facts.
+// Check both account and member, including drafts with an old account-only pin.
+async fn contributed_to_draft(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    candidate: &PlanningCandidate,
+    editor: &str,
+    actor: &str,
+    member: &str,
+) -> PgResult<bool> {
+    if actor == candidate.author_actor_id || actor == editor || member == candidate.author_person_id
+    {
+        return Ok(true);
+    }
+    let authors = [candidate.author_actor_id.clone(), editor.to_owned()];
+    let resolved =
+        crate::review::resolve_person_ids(tx, tenant, &candidate.project_id, &authors).await?;
+    for id in &authors {
+        let account = resolved.get(id).ok_or(PgError::Forbidden)?;
+        if account.has_conflicting_bindings() {
+            return Err(PgError::Forbidden);
+        }
+        if id == member
+            || account
+                .active_person()
+                .is_some_and(|(person, _)| person == member)
+        {
+            return Ok(true);
+        }
+        if account.kind() == "agent" && account.active_person().is_none() {
+            return Err(PgError::Forbidden);
+        }
+    }
+    Ok(false)
+}
+
+// A pending approval can predate member attribution. Do not interpret an old
+// false self_approved flag as proof of independence on a new publish or writeback.
+pub(crate) async fn check_planning_approval(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    candidate: &PlanningCandidate,
+    approval_id: &str,
+) -> PgResult<()> {
+    let row = tx
+        .query_opt(
+            "SELECT c.self_approve_policy_json, h.actor_id, a.approver_actor_id,
+                a.approver_person_id, a.self_approved
+         FROM awr_team.planning_candidates c
+         JOIN awr_team.planning_approvals a
+           ON (a.tenant_id,a.project_id,a.candidate_id,a.draft_revision,a.candidate_digest) =
+              (c.tenant_id,c.project_id,c.id,c.draft_revision,c.candidate_digest)
+         JOIN awr_team.planning_candidate_history h
+           ON (h.tenant_id,h.project_id,h.candidate_id,h.draft_revision) =
+              (c.tenant_id,c.project_id,c.id,c.draft_revision)
+         WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3 AND a.id=$4",
+            &[
+                &tenant,
+                &candidate.project_id,
+                &candidate.candidate_id,
+                &approval_id,
+            ],
+        )
+        .await?
+        .ok_or(PgError::StaleApproval)?;
+    let policy: OrdinaryPlanningSelfApprovePolicy =
+        serde_json::from_value(row.get(0)).map_err(|_| PgError::StaleApproval)?;
+    if policy.allow_self_approve_ordinary {
+        return Ok(());
+    }
+    let actor: &str = row.get(2);
+    let member: &str = row.get(3);
+    let resolved =
+        crate::review::resolve_person_ids(tx, tenant, &candidate.project_id, &[actor.to_owned()])
+            .await?;
+    let reviewer = resolved.get(actor).ok_or(PgError::StaleApproval)?;
+    if row.get::<_, bool>(4)
+        || (reviewer.kind() == "agent"
+            && reviewer.active_person().map(|(id, _)| id) != Some(member))
+        || contributed_to_draft(tx, tenant, candidate, row.get(1), actor, member).await?
+    {
+        return Err(PgError::StaleApproval);
+    }
+    Ok(())
+}
+
 fn json_string_list(v: &Value) -> PgResult<Vec<String>> {
     v.as_array()
         .ok_or_else(|| PgError::Protocol("expected json string array".into()))?
@@ -781,9 +886,12 @@ impl SourceStore {
         .await?;
         let row = tx
             .query_opt(
-                "SELECT self_approve_policy_json, delivery_completion_policy
-                 FROM awr_team.planning_candidates
-                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE",
+                "SELECT c.self_approve_policy_json, c.delivery_completion_policy, h.actor_id
+                 FROM awr_team.planning_candidates c
+                 JOIN awr_team.planning_candidate_history h
+                   ON (h.tenant_id,h.project_id,h.candidate_id,h.draft_revision) =
+                      (c.tenant_id,c.project_id,c.id,c.draft_revision)
+                 WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3 FOR UPDATE OF c",
                 &[&tenant_id, &project_id, &candidate_id],
             )
             .await?
@@ -805,14 +913,15 @@ impl SourceStore {
             tx.rollback().await?;
             return Ok(PlanningDecisionAttempt::CandidateChanged);
         }
-        let scope = crate::workstream_auth::authority_scope(&auth, None, None);
+        let mut scope = crate::workstream_auth::authority_scope(&auth, None, None);
+        scope.person_id = planning_member(&tx, &auth).await?;
         let resource = ResourceRef {
             tenant_id: tenant_id.into(),
             project_id: project_id.into(),
             workstream_id: None,
             work_id: None,
         };
-        let self_approved = authorize_planning_approve(
+        let mut self_approved = authorize_planning_approve(
             &scope,
             &resource,
             now_unix_ms(),
@@ -822,6 +931,18 @@ impl SourceStore {
             &delivery_policy,
         )
         .map_err(map_team)?;
+        self_approved |= contributed_to_draft(
+            &tx,
+            tenant_id,
+            &candidate,
+            row.get(2),
+            &auth.actor_id,
+            &scope.person_id,
+        )
+        .await?;
+        if self_approved && !policy.allow_self_approve_ordinary {
+            return Err(PgError::Forbidden);
+        }
         let (live_digest, live_epoch) = current_baseline(&tx, tenant_id, project_id).await?;
         match ensure_baseline_current(&candidate, &live_digest, &live_epoch) {
             Ok(()) => {}
@@ -960,7 +1081,8 @@ impl SourceStore {
             tx.rollback().await?;
             return Ok(PlanningDecisionAttempt::CandidateChanged);
         }
-        let scope = crate::workstream_auth::authority_scope(&auth, None, None);
+        let mut scope = crate::workstream_auth::authority_scope(&auth, None, None);
+        scope.person_id = planning_member(&tx, &auth).await?;
         let resource = ResourceRef {
             tenant_id: tenant_id.into(),
             project_id: project_id.into(),
@@ -1076,6 +1198,7 @@ impl SourceStore {
             .await?
         {
             let approval_id: String = row.get(0);
+            check_planning_approval(&tx, tenant_id, &candidate, &approval_id).await?;
             let digest: String = row.get(1);
             let person: String = row.get(2);
             let actor: String = row.get(3);
@@ -1641,8 +1764,8 @@ pub(super) async fn existing_candidate_for_create(
     else {
         return Ok(None);
     };
-    let person = attested_actor_person(&auth.actor_id, create.author_person_id.as_deref())
-        .map_err(map_team)?;
+    attested_actor_person(&auth.actor_id, create.author_person_id.as_deref()).map_err(map_team)?;
+    let person = planning_member(tx, auth).await?;
     let policy = create
         .self_approve_policy
         .clone()
@@ -1672,7 +1795,11 @@ pub(super) async fn existing_candidate_for_create(
     if row.get::<_, Value>(10) != json_of(serde_json::to_value(&policy))? {
         differs_in.push("self_approve_policy");
     }
-    if row.get::<_, String>(4) != person
+    // Before delegated planning identities were recorded, both author fields
+    // contained the account. Recognize that marker only on an exact retry,
+    // retaining all payload, actor and client comparisons.
+    let recorded_person: String = row.get(4);
+    if (recorded_person != person && recorded_person != auth.actor_id)
         || row.get::<_, String>(5) != auth.actor_id
         || row.get::<_, String>(6) != auth.client_id
     {
@@ -1719,8 +1846,8 @@ pub(super) async fn prepare_candidate_create(
         &policy.delivery_completion_policy,
     )
     .map_err(map_team)?;
-    let person = attested_actor_person(&auth.actor_id, create.author_person_id.as_deref())
-        .map_err(map_team)?;
+    attested_actor_person(&auth.actor_id, create.author_person_id.as_deref()).map_err(map_team)?;
+    let person = planning_member(tx, auth).await?;
     let candidate = PlanningCandidate {
         codec: planning_codec_for_changes(&create.changes).into(),
         candidate_id: candidate_id.to_owned(),

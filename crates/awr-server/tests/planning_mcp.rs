@@ -3115,3 +3115,261 @@ async fn mcp_publication_selection_case() {
     }
     client.cancel().await.unwrap();
 }
+
+// A person's second agent is a different execution identity, not a second
+// planning reviewer. Exercise the same scope correction through the MCP server.
+#[tokio::test]
+async fn planning_scope_change_needs_another_member_when_self_approval_is_disabled() {
+    Box::pin(member_scope_change()).await;
+}
+
+async fn member_scope_change() {
+    let (_guard, admin, db, read) = Box::pin(setup()).await;
+    let config = common::with_app_role(&common::test_config(), &db);
+    let source = awr_team_pg::SourceStore::from_config(config.clone());
+    let bound = Box::pin(registered_planning_source(&source)).await;
+    let authorizations = awr_team_pg::AuthorizationStore::from_config(config);
+    admin.batch_execute("
+        UPDATE awr_team.actors SET kind='agent' WHERE tenant_id='reader-tenant';
+        INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
+            VALUES('reader-tenant','assistant','agent','Assistant','active');
+        UPDATE awr_team.project_memberships SET role='maintainer',membership_version=membership_version+1;
+        INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+            VALUES('reader-tenant','reader-project','assistant','maintainer');
+        INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES
+            ('reader-tenant','reader-project','lee','Lee','active'),
+            ('reader-tenant','reader-project','sam','Sam','active');
+        UPDATE awr_team.workstream_grants SET actor_id='reviewer' WHERE client_id='cli-b';
+    ").await.unwrap();
+    for (actor, client, person, actions) in [
+        (
+            "agent",
+            "cli-a",
+            "lee",
+            json!(["inspect", "edit_planning", "publish_planning"]),
+        ),
+        (
+            "assistant",
+            "unscoped",
+            "lee",
+            json!(["inspect", "approve_planning"]),
+        ),
+        (
+            "reviewer",
+            "cli-b",
+            "sam",
+            json!(["inspect", "approve_planning"]),
+        ),
+    ] {
+        let binding = format!("binding-{actor}");
+        admin
+            .execute(
+                "UPDATE awr_team.credentials SET actor_id=$1 WHERE client_id=$2",
+                &[&actor, &client],
+            )
+            .await
+            .unwrap();
+        admin.execute("INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+            VALUES($1,$2,$3,$4,$5,'active')", &[&TENANT,&PROJECT,&binding,&person,&actor]).await.unwrap();
+        for stream in [1, 2] {
+            admin.execute("INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write)
+                VALUES($1,$2,$3,$4,$5,1,true,true)
+                ON CONFLICT(tenant_id,project_id,actor_id,client_id,workstream_id)
+                DO UPDATE SET can_read=true,can_write=true,grant_version=awr_team.workstream_grants.grant_version+1",
+                &[&TENANT,&PROJECT,&actor,&client,&awr_core::Id::from(stream).to_string()]).await.unwrap();
+        }
+        authorizations.issue(TENANT, PROJECT, &awr_core::IssueAuthorizationRequest {
+            request_key:format!("issue-{actor}"),
+            authorization:serde_json::from_value(json!({
+                "id":format!("grant-{actor}"), "authorizer_person_id":"lee","responsible_person_id":person,
+                "subject_kind":"agent","subject_id":actor,"client_id":client,"binding_id":binding,
+                "actions":actions,"scope":{"kind":"project","project_id":PROJECT},
+                "status":"active","verifiable_capabilities":[],"self_reported_skill_hints":[],"created_at_ms":1000
+            })).unwrap()
+        }).await.unwrap();
+    }
+    Box::pin(check_legacy_approval(&source, &admin)).await;
+    let server = start(read).await;
+    let author = connect(&server, A).await;
+    let other_agent = connect(&server, NONE).await;
+    let reviewer = connect(&server, B).await;
+    let prepare = json!({"protocol_version":1,"op":"work.prepare","work_id":"a"});
+    let baseline = call(&author, "awr_team_query", prepare.clone(), false).await;
+    let contract = &baseline["data"]["published_contract"];
+    let mut before = draft("a");
+    before.title = "a".into();
+    before.workstream = Some("alpha".into());
+    before.definition_state = DraftDefinitionState::Enabled;
+    before.goals = serde_json::from_value(contract["goals"].clone()).unwrap();
+    before.acceptance = serde_json::from_value(contract["acceptance"].clone()).unwrap();
+    before.scope_paths = serde_json::from_value(contract["scope_paths"].clone()).unwrap();
+    before.completion_policy = contract["completion_policy"].as_str().unwrap().into();
+    let mut after = before.clone();
+    after.scope_paths.push("tests".into());
+    let mut policy = OrdinaryPlanningSelfApprovePolicy::ordinary_default();
+    policy.allow_self_approve_ordinary = false;
+    let created = call(
+        &author,
+        "awr_team_planning_draft",
+        json!({
+            "protocol_version":1,"request_id":"extend-scope","mode":"create",
+            "changes":[DraftChange{op:DraftOpKind::EditFields,before:Some(before),after}],
+            "project_goal_keys":["alpha","private-beta"],"allowed_spec_roots":["src","tests"],
+            "self_approve_policy":policy
+        }),
+        false,
+    )
+    .await;
+    let id = &created["result"]["candidate_id"];
+    let digest = &created["result"]["candidate_digest"];
+    let approve = |request: &str| json!({"protocol_version":1,"request_id":request,"candidate_id":id,"candidate_digest":digest});
+    let preview = call(
+        &reviewer,
+        "awr_team_planning_preview",
+        json!({"protocol_version":1,"candidate_id":id}),
+        false,
+    )
+    .await;
+    assert_eq!(preview["diff"]["candidate_digest"], *digest);
+    let unchanged = mcp_activation_facts(&admin).await;
+    let denied = call(
+        &other_agent,
+        "awr_team_planning_approve",
+        approve("same-member"),
+        true,
+    )
+    .await;
+    assert_eq!(denied["code"], "Forbidden");
+    assert_eq!(mcp_activation_facts(&admin).await, unchanged);
+    let pending = admin
+        .query_one(
+            "SELECT state,(SELECT count(*) FROM awr_team.planning_approvals WHERE candidate_id=$1)
+         FROM awr_team.planning_candidates WHERE id=$1",
+            &[&id.as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.get::<_, String>(0), "drafting");
+    assert_eq!(pending.get::<_, i64>(1), 0);
+    let approved = call(
+        &reviewer,
+        "awr_team_planning_approve",
+        approve("independent"),
+        false,
+    )
+    .await;
+    assert_eq!(approved["result"]["self_approved"], false);
+    let replay = call(
+        &reviewer,
+        "awr_team_planning_approve",
+        approve("independent"),
+        false,
+    )
+    .await;
+    assert_eq!(replay["result"], approved["result"]);
+    let late = call(
+        &other_agent,
+        "awr_team_planning_approve",
+        approve("another-request"),
+        false,
+    )
+    .await;
+    assert_eq!(late["result"]["code"], "PlanningCandidateClosed");
+    assert_eq!(late["result"]["approval_written"], false);
+    let facts = admin
+        .query_one(
+            "SELECT c.author_person_id,c.author_actor_id,c.author_client_id,
+                a.approver_person_id,a.approver_actor_id,a.approver_client_id,a.candidate_digest
+         FROM awr_team.planning_candidates c JOIN awr_team.planning_approvals a
+           ON a.tenant_id=c.tenant_id AND a.project_id=c.project_id AND a.candidate_id=c.id
+          AND a.draft_revision=c.draft_revision WHERE c.id=$1",
+            &[&id.as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (0..7)
+            .map(|i| facts.get::<_, String>(i))
+            .collect::<Vec<_>>(),
+        [
+            "lee",
+            "agent",
+            "cli-a",
+            "sam",
+            "reviewer",
+            "cli-b",
+            digest.as_str().unwrap()
+        ]
+    );
+    let mut publish = approve("apply-scope");
+    publish["activate"] = json!(true);
+    publish["impact_proven"] = json!(true);
+    let activated = call(&author, "awr_team_planning_publish", publish, false).await;
+    assert!(activated["result"]["activation"]["activated_snapshot_id"].is_string());
+    let prepared = call(&author, "awr_team_query", prepare, false).await;
+    assert_ne!(
+        prepared["data"]["contract_hash"],
+        baseline["data"]["contract_hash"]
+    );
+    assert_eq!(
+        prepared["data"]["published_contract"]["scope_paths"],
+        json!(["src", "tests"])
+    );
+    assert!(
+        std::fs::read_to_string(bound.root.join("ledger.yaml"))
+            .unwrap()
+            .contains("tests")
+    );
+}
+
+// Seed the account-only identity fields of a pre-upgrade draft. Its creator
+// must still be able to recover it, but publication needs independent evidence.
+async fn check_legacy_approval(source: &awr_team_pg::SourceStore, admin: &tokio_postgres::Client) {
+    let mut policy = OrdinaryPlanningSelfApprovePolicy::ordinary_default();
+    policy.allow_self_approve_ordinary = false;
+    let mut task = draft("LEGACY");
+    task.workstream = Some("alpha".into());
+    let create = awr_team_pg::DraftCandidateCreate {
+        changes: vec![DraftChange {
+            op: DraftOpKind::CreateTask,
+            before: None,
+            after: task,
+        }],
+        suggestion_ids: vec![],
+        allowed_spec_roots: vec!["specs".into()],
+        project_goal_keys: vec!["delivery".into()],
+        self_approve_policy: Some(policy),
+        author_person_id: Some("agent".into()),
+        predetermined_candidate_id: Some("legacy-plan".into()),
+    };
+    let candidate = source
+        .create_planning_candidate(TENANT, PROJECT, A, &create)
+        .await
+        .unwrap();
+    admin.batch_execute("UPDATE awr_team.planning_candidates SET author_person_id=author_actor_id WHERE id='legacy-plan'").await.unwrap();
+    let retry = source
+        .create_planning_candidate(TENANT, PROJECT, A, &create)
+        .await
+        .unwrap();
+    assert_eq!(retry["resumed"], true);
+    assert_eq!(retry["candidate_digest"], candidate["candidate_digest"]);
+    admin.batch_execute("INSERT INTO awr_team.planning_approvals
+        (tenant_id,project_id,id,candidate_id,candidate_digest,draft_revision,approver_person_id,approver_actor_id,approver_client_id,self_approved)
+        SELECT tenant_id,project_id,'legacy-approval',id,candidate_digest,draft_revision,'assistant','assistant','unscoped',false
+        FROM awr_team.planning_candidates WHERE id='legacy-plan';
+        UPDATE awr_team.planning_candidates SET state='approved' WHERE id='legacy-plan'").await.unwrap();
+    assert!(matches!(
+        source
+            .publish_planning_candidate(
+                TENANT,
+                PROJECT,
+                A,
+                "legacy-plan",
+                candidate["candidate_digest"].as_str().unwrap()
+            )
+            .await,
+        Err(awr_team_pg::PgError::StaleApproval)
+    ));
+    let count:i64=admin.query_one("SELECT count(*) FROM awr_team.planning_publish_receipts WHERE candidate_id='legacy-plan'", &[]).await.unwrap().get(0);
+    assert_eq!(count, 0);
+}
