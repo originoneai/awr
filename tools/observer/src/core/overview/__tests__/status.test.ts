@@ -184,6 +184,53 @@ describe('nine task states', () => {
     expect(one(baseTask('decider'), { decisions: complete([decision('decider')]) }).status).toBe('waiting');
   });
 
+  it('uses present work state after a delivery is withdrawn, even when the last report says delivered', () => {
+    const reopened = baseTask('revision', {
+      definitionState: 'enabled', runtimeState: 'unclaimed', phase: 'delivered',
+      acceptance: undefined, acceptanceCount: 2, integrated: undefined, submittedResultAtUnixMs: undefined,
+      report: { completed: true, reportedAtUnixMs: NOW - DAY },
+      executionHealth: { state: 'inactive', reason: 'claim_not_live', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const retired = reviewRound('revision', 'approved', { current: false });
+    const earlier = { reviewRounds: complete([retired]) };
+    expect(one(reopened, earlier).status).toBe('ready');
+
+    const waiting = baseTask('consumer', {
+      ...reopened, id: 'consumer',
+      report: { completed: true, stale: true, reportedAtUnixMs: NOW - DAY },
+      executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false, wait_since_unix_ms: NOW - DAY },
+    });
+    const result = deriveOverview(makeInput({
+      tasks: complete([reopened, waiting]),
+      dependencies: complete([dependency('consumer', 'revision')]),
+      reviewRounds: complete([retired, reviewRound('consumer', 'approved', { current: false })]),
+    }));
+    expect(result.tasks.map(task => task.status)).toEqual(['ready', 'waiting']);
+    expect(result.taskCounts.byStatus.claimed.count).toBe(0);
+    expect(result.taskCounts.byStatus.verified.count).toBe(0);
+  });
+
+  it('requires positive evidence of a retired approval before dismissing a delivery report', () => {
+    const task = baseTask('revision', {
+      definitionState: 'enabled', runtimeState: 'unclaimed', phase: 'delivered',
+      report: { completed: true, reportedAtUnixMs: NOW - DAY },
+      submittedResultAtUnixMs: undefined, integrated: undefined,
+      executionHealth: { state: 'inactive', reason: 'claim_not_live', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const old = reviewRound('revision', 'approved', { current: false });
+    const retired = { reviewRounds: complete([old]) };
+    expect(one(task).status).toBe('unknown');
+    expect(one(task, { reviewRounds: { coverage: 'partial', reason: 'permission-restricted', items: [old] } }).status).toBe('unknown');
+    expect(one(task, { reviewRounds: complete([{ ...old, current: true }]) }).status).toBe('unknown');
+    expect(one({ ...task, integrated: true }, retired).status).toBe('unknown');
+    expect(one({ ...task, integrated: false }, retired).status).toBe('unknown');
+    expect(one({ ...task, integrated: false, integrationRejected: true }, retired).status).toBe('waiting');
+    expect(one({ ...task, submittedResultAtUnixMs: NOW - 500 }, retired).status).toBe('unknown');
+    expect(one({ ...task, runtimeState: 'claimed', started: true }, retired).status).toBe('unknown');
+    expect(one({ ...task, executionHealth: { ...task.executionHealth!, state: 'recovery' } }, retired).status).toBe('unknown');
+    expect(one(task, { reviewRounds: complete([old, reviewRound('revision', 'open', { roundIndex: 2 })]) }).status).toBe('review');
+  });
+
   it('distinguishes ready from planned using written criteria and upstream state', () => {
     expect(one(baseTask('ready')).status).toBe('ready');
     expect(one(baseTask('planned', { acceptance: [] })).status).toBe('planned');
