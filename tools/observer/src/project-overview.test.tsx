@@ -372,6 +372,27 @@ describe('ProjectOverview prototype structure and interactions', () => {
     return { overview, model, response };
   }
 
+  it('keeps a reviewed task in progress on the stream bar until delivery is confirmed', async () => {
+    const { overview, model, response } = releaseProgress(true);
+    const work = overview.works[2];
+    work.status = response.result.data.items[0].tasks[2].status = 'claimed';
+    Object.assign(model.input.tasks.items![2], {
+      contractHash: work.contract_hash, workstreamId: work.workstream_id, definitionState: 'enabled',
+      runtimeState: 'claimed', started: true, phase: 'ready_for_review',
+      report: { completed: false, reportedAtUnixMs: NOW - 200 },
+      executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: NOW - 300 },
+    });
+    model.input.reviewRounds = { coverage: 'complete', items: [1, 2].map(roundIndex => ({
+      taskId: work.key, roundIndex, state: 'approved', current: roundIndex === 2,
+      reviewerRole: 'simulated_member_reviewer', decidedAtUnixMs: NOW - 100,
+    })) };
+    setupOverview({ model, overview, goals: response.result.data });
+    const stream = await screen.findByTestId('workstream-row-WS-FE');
+    await within(stream).findByRole('img', { name: /核验过 0，标了完成 0，已开始（含等待）1，没开始 0/ });
+    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('已记录完成 2 / 3 件');
+  });
+
   it.each([false, true])('refreshes the goal total when a task reopens with restricted activity (paged: %s)', async (paged) => {
     const initial = releaseProgress(false, paged);
     const changed = releaseProgress(true, paged);

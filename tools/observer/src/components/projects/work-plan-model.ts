@@ -1,7 +1,7 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { awaitingIntegrationRepair, awaitingProgressReport, followUp, historicalState, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
-import { isReviewPhase, latestCurrentReview } from '../../core/overview/review';
+import { awaitingProgressReport, followUp, historicalState, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
+import { isReviewPhase } from '../../core/overview/review';
 import { groupWorks } from '../../core/observation';
 import { readsAsName, taskOwnerName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -14,7 +14,6 @@ import {
   type OverviewApproval,
   type OverviewDerivation,
   type OverviewPart,
-  type OverviewReviewRound,
   type OverviewTask,
 } from '../../core/overview';
 import { ApiError, apiPost, isAuthError } from '../../lib/api';
@@ -27,6 +26,7 @@ import type {
   TeamReadResponse,
   TeamWork,
 } from '../../lib/types';
+import { completionCountsForTasks, incompleteWorkScope, rowOutcome, unknownProgress, workProgress, type WorkOutcome } from './work-progress';
 import type { GoalProgress } from './goal-progress';
 import type { ProjectListModel } from './project-list-model';
 import { extractHistoricalWorks, matchingGroupedReport, projectModelCoverage, type HistoricalWorkEntry } from './project-overview-model';
@@ -116,7 +116,7 @@ export interface WorkPlanTaskRow {
   workstreamId: string;
   status: DerivedTaskStatus;
   /** Display-only facts. Only the derivation can establish verified completion. */
-  outcome: 'recorded' | 'approved' | 'integration-rejected' | null;
+  outcome: WorkOutcome;
   simulatedReview: boolean;
   awaitingProgress: boolean;
   agentActive: boolean | null;
@@ -211,18 +211,12 @@ function extractBreakdownGoalTitle(rawTitle: string | null): string | null {
   return rawTitle;
 }
 
-// A current review on unfinished work is enough to classify it as open in
-// the plan. It grants no completion or verification in the shared overview.
-function unknownPlanStatus(task: WorkPlanTaskRow): boolean {
-  return task.status === 'unknown' && task.outcome !== 'approved';
-}
-
 function matchesFilter(task: WorkPlanTaskRow, filter: WorkPlanFilterId): boolean {
   switch (filter) {
     case 'all':
       return true;
     case 'open':
-      return task.status !== 'verified' && !unknownPlanStatus(task);
+      return task.status !== 'verified' && !unknownProgress(task);
     case 'review':
       return task.status === 'review';
     case 'claimed':
@@ -230,25 +224,6 @@ function matchesFilter(task: WorkPlanTaskRow, filter: WorkPlanFilterId): boolean
     case 'done':
       return task.status === 'verified';
   }
-}
-
-function completionCountsForTasks(
-  tasks: readonly WorkPlanTaskRow[],
-  statusesComplete: boolean,
-): CompletionCounts | null {
-  if (!statusesComplete) return null;
-  if (tasks.some(unknownPlanStatus)) return null;
-  let verified = 0;
-  let reported = 0;
-  let inProgress = 0;
-  let notStarted = 0;
-  for (const task of tasks) {
-    if (task.status === 'verified') verified += 1;
-    else if (task.status === 'claimed') reported += 1;
-    else if (task.status === 'ready' || task.status === 'planned') notStarted += 1;
-    else inProgress += 1;
-  }
-  return { verified, reported, inProgress, notStarted };
 }
 
 function isPendingCandidate(item: PlanningCandidatesData['items'][number]): boolean {
@@ -305,43 +280,6 @@ function derivePendingBreakdown({
     proposedAtUnixMs,
     inboxDetailKey,
   };
-}
-
-function reviewByTask(model?: ProjectListModel) {
-  const rounds = model?.input.reviewRounds;
-  const byTask = new Map<string, OverviewReviewRound[]>();
-  const decisions = new Map<string, OverviewReviewRound | null>();
-  if (!rounds || rounds.coverage === 'unread') return decisions;
-  for (const round of rounds.items) {
-    if (!round.taskId) continue;
-    const list = byTask.get(round.taskId) ?? [];
-    list.push(round);
-    byTask.set(round.taskId, list);
-  }
-  for (const [id, items] of byTask) {
-    decisions.set(id, latestCurrentReview({ ...rounds, items }, id));
-  }
-  return decisions;
-}
-
-function rowOutcome(
-  status: DerivedTaskStatus, source: OverviewTask | undefined, review: OverviewReviewRound | null | undefined,
-): WorkPlanTaskRow['outcome'] {
-  if (status === 'waiting' && source && awaitingIntegrationRepair(source)) return 'integration-rejected';
-  if (!source || (status !== 'unknown' && status !== 'claimed')
-    || review === null || review?.state === 'rejected') return null;
-  const health = source.executionHealth;
-  if (source.runtimeState === 'completed') {
-    return !health || (health.state === 'completed' && health.reason === 'recorded_completion') ? 'recorded' : null;
-  }
-  if (review?.state !== 'approved' || health?.state === 'recovery' || source.externalWait
-    || !['claimed', 'in_progress', 'unclaimed'].includes(source.runtimeState ?? '')) return null;
-  // A previous review does not resolve a new dependency or decision.
-  if (['waiting_dependency', 'waiting_user', 'blocked', 'reworking'].includes(source.phase ?? '')) return null;
-  const reviewWait = health?.reason === 'review_pending' || health?.reason === 'reported_ready'
-    || (health?.reason === 'structured_wait' && isReviewPhase(source.phase));
-  if (health?.state === 'waiting' && !reviewWait) return null;
-  return 'approved';
 }
 
 function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefined, modelNewer: boolean, work?: TeamWork) {
@@ -417,23 +355,14 @@ export function deriveWorkPlan({
   }
 
   const normalizedStreamFilter = cleanText(streamFilter);
-  const overviewScopeFailed = Boolean(
-    overview && (overview.coverage.scope.status === 'failed' || overview.coverage.failed > 0 || overview.coverage.truncated),
-  );
+  const overviewScopeFailed = incompleteWorkScope(overview);
   const modelTasksComplete = Boolean(
     derived && usableModel?.input.tasks.coverage === 'complete' && !orderingIncomparable,
   );
 
-  const modelPlane = usableModel?.freshness.authoritative;
-  const groupedPlane = overview?.freshness.authoritative;
-  const current = !orderingIncomparable && modelPlane?.status !== 'stale' && modelPlane?.status !== 'failed';
-  // Activity can be viewer-only even with a complete task read. Compare versions
-  // only when both responses include an authoritative measurement.
-  const measured = hasAuthoritativeMeasurement(modelPlane) && hasAuthoritativeMeasurement(groupedPlane);
-  const modelNewer = measured && compareAuthoritative(modelPlane, groupedPlane) === 'keep';
-  const useFacts = current && modelTasksComplete
-    && (!measured || compareAuthoritative(groupedPlane, modelPlane) === 'replace');
-  const reviewsByTask = reviewByTask(useFacts ? usableModel : undefined);
+  const { facts, modelPlane, groupedPlane, measured, modelNewer, useFacts, sourceCount } = workProgress(
+    projectKey, overview, usableModel, modelTasksComplete,
+  );
   const otherWaits = new Set(derived?.waits.map((wait) => wait.task.id));
   const activity = usableModel?.input.activity;
   const restrictedActivity = modelPlane?.status === 'not_measured' && modelPlane.comparison !== 'incomparable'
@@ -442,12 +371,8 @@ export function deriveWorkPlan({
   const tasks = usableModel?.input.tasks;
   const restricted = tasks && tasks.coverage !== 'complete' && tasks.reason === 'permission-restricted';
   const derivedById = new Map<string, DerivedTask>();
-  const sources = new Map<string, OverviewTask>();
   for (const task of derived?.tasks ?? []) {
     if (task.id && (task.projectId === null || task.projectId === projectKey)) derivedById.set(task.id, task);
-  }
-  for (const task of tasks?.items ?? []) {
-    if (task.id && task.projectId === projectKey) sources.set(task.id, task);
   }
 
   const viewer = usableModel?.input.options.views?.me;
@@ -456,26 +381,14 @@ export function deriveWorkPlan({
     && !overview.coverage.scope.truncated && usableModel.coverage?.tasks?.status === 'complete'
     && (!viewer || (viewer.projectId === projectKey
       && (overview.identity?.person_id == null || viewer.personId === overview.identity.person_id)))
-    && sources.size === tasks?.items?.length
+    && sourceCount === tasks?.items?.length
     && new Set(overview.works.map((work) => work.key)).size === overview.works.length;
 
   function buildRow(id: string, work?: TeamWork): WorkPlanTaskRow {
-    const raw = sources.get(id);
-    // A partial model has no shared revision. Do not carry a rejection across
-    // a grouped read that already records completion or a replacement request.
-    const groupedOutcome = at(work, ['observation_summary', 'outcome']);
-    const conflict = raw && awaitingIntegrationRepair(raw) && !modelNewer && work
-      && (work.status !== raw.runtimeState || (groupedOutcome !== undefined
-        && (at(groupedOutcome, ['reason']) != null
-          || at(groupedOutcome, ['value', 'integration', 'current_binding']) !== true
-          || at(groupedOutcome, ['value', 'integration', 'state']) !== 'rejected')));
-    const matches = !work || (!conflict && (!raw?.contractHash || raw.contractHash === work.contract_hash)
-      && (!raw?.workstreamId || raw.workstreamId === work.workstream_id));
-    const source = useFacts && matches ? raw : undefined;
+    const { source, review } = facts(id, work);
     // Older project-scoped responses can omit the row's project id. Their
     // status is usable on its own, but cannot be joined to a second read.
     const task = useFacts && (source || !work) ? derivedById.get(id) : undefined;
-    const review = source ? reviewsByTask.get(id) : undefined;
     // A visible rejection may have been replaced by a hidden or newer round.
     const status = task?.status === 'returned' && review === null ? 'unknown' : task?.status ?? 'unknown';
     const outcome = rowOutcome(status, source, review);
@@ -573,7 +486,7 @@ export function deriveWorkPlan({
     : null;
 
   const allTasks = scopedStreamIds.flatMap((id) => streamRowsById.get(id) ?? []);
-  const hasUnknownStatus = allTasks.some(unknownPlanStatus);
+  const hasUnknownStatus = allTasks.some(unknownProgress);
   const allCountComplete = Boolean(
     !orderingIncomparable
     && !overviewScopeFailed

@@ -1,3 +1,4 @@
+import { deriveProjectOverview } from './project-overview-model';
 import { describe, expect, it } from 'vitest';
 import type { PlanningCandidatesData, TeamOverviewResponse } from '../../lib/types';
 import { demoOverviewModelResponse } from '../../test-fixtures/overview-model';
@@ -487,6 +488,69 @@ describe('deriveWorkPlan', () => {
     expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null });
     Object.assign(task.report, { stale: true, reportedAtUnixMs: NOW });
     expect(plan().allTasks[0].nextStep).toBeNull();
+  });
+
+  it('counts a reviewed handoff consistently without promoting it to a completed delivery', () => {
+    const { model, overview, task, round, plan } = structuredWaitFixture('ready_for_review');
+    Object.assign(task, { integrated: undefined, submittedResultAtUnixMs: undefined });
+    model.input.reviewRounds = { coverage: 'complete', items: [{ ...round, current: false, roundIndex: 1 }, round] };
+    for (const reviewerRole of ['simulated_member_reviewer', 'independent_reviewer']) {
+      Object.assign(round, { reviewerRole });
+      const summary = deriveProjectOverview({ projectKey: model.project, overview, model });
+      const stream = summary.workstreams[0];
+      expect(stream.tasks[0]).toMatchObject({ status: 'unknown', unknownReasons: ['verification-incomplete'] });
+      expect(stream.counts).toEqual({ verified: 0, reported: 0, inProgress: 1, notStarted: 0 });
+      expect(stream.counts).toEqual(plan().visibleGroups[0].counts);
+      expect(summary.deliverability.status).not.toBe('ready');
+    }
+  });
+
+  it('withholds an approval when grouped delivery facts disagree or the read is cut short', () => {
+    const { model, overview, work, plan } = structuredWaitFixture('ready_for_review');
+    const summary = () => deriveProjectOverview({ projectKey: model.project, overview, model }).workstreams[0];
+    overview.coverage.truncated = true;
+    expect(summary().counts).toBeNull();
+    expect(plan().visibleGroups[0].counts).toBeNull();
+    overview.coverage.truncated = false;
+    overview.coverage.scope.truncated = true;
+    expect(summary().counts).toBeNull();
+    expect(plan().visibleGroups[0].counts).toBeNull();
+    overview.coverage.scope.truncated = false;
+    work.status = 'completed';
+    expect(summary().counts).toBeNull();
+    expect(plan().allTasks[0].outcome).toBeNull();
+    work.status = 'claimed';
+    const integration = { current_binding: true, state: 'rejected' };
+    Object.assign(work, { observation_summary: { outcome: { value: { integration } } } });
+    expect(summary().counts).toBeNull();
+    expect(plan().allTasks[0].outcome).toBeNull();
+    // A proven newer read supersedes the grouped outcome.
+    model.freshness.authoritative = { ...overview.freshness.authoritative, project_revision: '19' };
+    expect(summary().counts).toMatchObject({ inProgress: 1 });
+    expect(plan().allTasks[0].outcome).toBe('approved');
+  });
+
+  it('does not resolve incomplete work from an old, ambiguous or unrelated approval', () => {
+    const { model, overview, task, work, round, plan } = structuredWaitFixture('ready_for_review');
+    const counts = () => deriveProjectOverview({ projectKey: model.project, overview, model }).workstreams[0].counts;
+    work.contract_hash = 'previous';
+    expect(counts()).toBeNull();
+    work.contract_hash = task.contractHash;
+    task.workstreamId = 'other';
+    expect(counts()).toBeNull();
+    task.workstreamId = work.workstream_id;
+    task.executionHealth.state = 'recovery';
+    expect(counts()).toBeNull();
+    task.executionHealth.state = 'waiting';
+    model.freshness.authoritative.status = 'stale';
+    expect(counts()).toBeNull();
+    model.freshness.authoritative.status = 'not_measured';
+    model.input.reviewRounds = { coverage: 'complete', items: [round, { ...round }] };
+    expect(counts()).toBeNull();
+    model.input.reviewRounds = { coverage: 'unread', reason: 'permission-restricted' };
+    // Without a readable review, only the reported wait is known.
+    expect(plan().allTasks[0].outcome).toBeNull();
+    expect(counts()).toEqual({ verified: 0, reported: 0, inProgress: 1, notStarted: 0 });
   });
 
   it.each(['reported_ready', 'structured_wait'])('orders an approved handoff with restricted activity (%s)', (reason) => {
