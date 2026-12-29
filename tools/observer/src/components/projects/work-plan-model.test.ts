@@ -154,6 +154,56 @@ function reviewPlanFixture() {
   return { model, task, work, overview, round, plan };
 }
 
+function pickupPlanFixture() {
+  const model = makeModel();
+  const overview = makeOverview();
+  overview.workstreams = overview.workstreams.slice(0, 1);
+  overview.works = overview.works.slice(0, 3);
+  overview.coverage.scope.enumerated = 1;
+  overview.coverage.streams = overview.coverage.streams.slice(0, 1);
+  overview.coverage.succeeded = 1;
+  overview.coverage.works_enumerated = overview.coverage.works_total = 3;
+  overview.freshness.authoritative = {
+    status: 'measured', coordinator_epoch: 'epoch', source_snapshot_id: 'scope', project_revision: '8',
+  };
+  model.input.options.views = { me: { projectId: model.project, personId: 'M-004' } };
+  model.input.activity = { coverage: 'partial', reason: 'permission-restricted', items: [] };
+  model.coverage.activity = { status: 'partial', reason: 'permission-restricted', missing: [] };
+  model.freshness.authoritative = { status: 'not_measured' };
+  model.input.dependencies = { coverage: 'complete', items: [] };
+  model.input.reviewRounds = { coverage: 'complete', items: [] };
+  const reports = ['not_reported_by_client', 'client_capability_unknown', 'no_session']
+    .map(reason => ({ value: null, reason }));
+  const tasks = overview.works.map((work, index) => {
+    const started = index < 2;
+    const owner = model.input.members.items![index + 1];
+    const runtimeState = started ? 'claimed' : null;
+    Object.assign(work, {
+      status: runtimeState ?? 'unknown', owner_person: owner.displayName, next_step: null,
+      observation_summary: {
+        version: 1, owner: { value: { person_id: owner.personId, display_name: owner.displayName }, reason: null },
+        runtime: { value: runtimeState, reason: started ? null : 'no_runtime' },
+        execution: { value: started ? { session_state: 'active' } : null, reason: started ? null : 'no_session' },
+        report: reports[index],
+        outcome: { value: null, reason: 'no_reported_outcome' },
+        completion: { value: null, reason: 'no_completion' },
+      },
+    });
+    return {
+      ...model.input.tasks.items!.at(-1)!, id: work.key, title: work.title, ownerPersonId: owner.personId,
+      workstreamId: work.workstream_id, contractHash: work.contract_hash, definitionState: 'enabled',
+      started, runtimeState, agentActive: started, report: null,
+      executionHealth: started ? {
+        state: 'unknown', reason: 'awaiting_progress_report', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: null,
+      } : undefined,
+    };
+  });
+  model.input.tasks = { coverage: 'complete', items: tasks };
+  const plan = () => deriveWorkPlan({ projectKey: model.project, overview, model, activeFilter: 'open' });
+  return { model, overview, task: tasks[0], work: overview.works[0], report: reports[0], plan };
+}
+
 function unassignedPlanFixture() {
   const model = makeModel();
   const overview = makeOverview();
@@ -875,6 +925,44 @@ describe('deriveWorkPlan', () => {
     task.executionHealth.state = 'unknown';
     model.input.dependencies = { coverage: 'unread', reason: 'permission-restricted' };
     expect(plan().allTasks[0].awaitingProgress).toBe(false);
+  });
+
+  it('keeps both pickups in the open filter while progress awaits the first reports', () => {
+    const { plan } = pickupPlanFixture();
+    const result = plan();
+    expect(WORK_PLAN_FILTERS.map((key) => result.filters[key].count)).toEqual([3, 3, 0, 0, 0]);
+    expect(result.coverage.hasUnknownStatus).toBe(false);
+    expect(result.totalVisibleTasks).toBe(3);
+    const [group] = result.visibleGroups;
+    expect(group.visibleTasks.filter((row) => row.awaitingProgress).map((row) => row.id).sort())
+      .toEqual(['T-103', 'T-107']);
+    expect(group.counts).toBeNull();
+  });
+
+  it('keeps visible pickups but withholds totals when another task has not reached the grouped read', () => {
+    const { model, task, plan } = pickupPlanFixture();
+    model.input.tasks = { coverage: 'complete', items: [...model.input.tasks.items!, { ...task, id: 'T-200' }] };
+    const result = plan();
+    expect(result.totalVisibleTasks).toBe(3);
+    expect(WORK_PLAN_FILTERS.map((key) => result.filters[key].count)).toEqual([null, null, null, null, null]);
+  });
+
+  it.each<[string, (fixture: ReturnType<typeof pickupPlanFixture>) => void]>([
+    ['unread reviews', ({ model }) => { model.input.reviewRounds = { coverage: 'unread', reason: 'permission-restricted' }; }],
+    ['inactive session', ({ task }) => { task.agentActive = false; }],
+    ['draft work', ({ task }) => { task.definitionState = 'draft'; }],
+    ['conflicting owner', ({ task }) => { task.ownerPersonId = 'M-003'; }],
+    ['conflicting runtime', ({ work }) => { work.status = 'completed'; }],
+    ['unread report', ({ report }) => { report.reason = 'permission_restricted'; }],
+    ['another contract', ({ work }) => { work.contract_hash = 'previous'; }],
+    ['stale tasks', ({ model }) => { model.freshness.authoritative.status = 'stale'; }],
+    ['unconfirmed execution', ({ task }) => { task.executionHealth!.reason = 'no_live_claim'; }],
+  ])('withholds filter counts when a pickup is mixed with %s', (_reason, change) => {
+    const fixture = pickupPlanFixture();
+    change(fixture);
+    const result = fixture.plan();
+    expect(WORK_PLAN_FILTERS.slice(1).map((key) => result.filters[key].count)).toEqual([null, null, null, null]);
+    expect(result.coverage.hasUnknownStatus).toBe(true);
   });
 
   it('derives exact filter counts, grouped workstreams, returned highlight, pending breakdown, and goal', () => {

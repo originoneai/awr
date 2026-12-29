@@ -134,7 +134,7 @@ export interface WorkPlanGroup {
   title: string | null;
   allTasks: WorkPlanTaskRow[];
   visibleTasks: WorkPlanTaskRow[];
-  /** Null whenever a row cannot be classified by the plan filters. */
+  /** A pickup can be open without any progress to count yet. */
   counts: CompletionCounts | null;
   /** Null when scope coverage is incomplete; otherwise allTasks.length. */
   totalCount: number | null;
@@ -211,12 +211,33 @@ function extractBreakdownGoalTitle(rawTitle: string | null): string | null {
   return rawTitle;
 }
 
-function matchesFilter(task: WorkPlanTaskRow, filter: WorkPlanFilterId): boolean {
+// The two reads can agree that a task is open before there is a progress report.
+// Require the structured owner and session, never infer a pickup from its label.
+function confirmedPickup(source?: OverviewTask, work?: TeamWork): boolean {
+  if (!source?.ownerPersonId || !source.workstreamId || !source.contractHash
+    || source.definitionState !== 'enabled' || source.runtimeState !== 'claimed'
+    || !source.agentActive || !source.started || source.report !== null || source.externalWait
+    || work?.status !== 'claimed' || at(work, ['historical_responsibility']) != null) return false;
+  const summary = at(work, ['observation_summary']);
+  const reportReason = at(summary, ['report', 'reason']);
+  return at(summary, ['version']) === 1
+    && at(summary, ['owner', 'reason']) === null
+    && at(summary, ['owner', 'value', 'person_id']) === source.ownerPersonId
+    && at(summary, ['runtime', 'value']) === source.runtimeState
+    && at(summary, ['runtime', 'reason']) === null
+    && at(summary, ['execution', 'value', 'session_state']) === 'active'
+    && at(summary, ['execution', 'reason']) === null
+    && at(summary, ['report', 'value']) === null && (reportReason === 'not_reported_by_client' || reportReason === 'client_capability_unknown')
+    && at(summary, ['outcome', 'value']) === null && at(summary, ['outcome', 'reason']) === 'no_reported_outcome'
+    && at(summary, ['completion', 'value']) === null && at(summary, ['completion', 'reason']) === 'no_completion';
+}
+
+function matchesFilter(task: WorkPlanTaskRow, filter: WorkPlanFilterId, pickups: ReadonlySet<WorkPlanTaskRow>): boolean {
   switch (filter) {
     case 'all':
       return true;
     case 'open':
-      return task.status !== 'verified' && !unknownProgress(task);
+      return task.status !== 'verified' && (!unknownProgress(task) || pickups.has(task));
     case 'review':
       return task.status === 'review';
     case 'claimed':
@@ -376,13 +397,17 @@ export function deriveWorkPlan({
   }
 
   const viewer = usableModel?.input.options.views?.me;
-  const sameOwnerRead = overview?.ok && usableModel?.ok && !overviewScopeFailed
-    && useFacts && measured && !modelNewer && groupedPlane?.status === 'measured'
+  const pickups = new Set<WorkPlanTaskRow>();
+  const groupedIds = new Set(overview?.works.map((work) => work.key));
+  const completeOwnerReads = overview?.ok && usableModel?.ok && !overviewScopeFailed
+    && useFacts && groupedPlane?.status === 'measured'
     && !overview.coverage.scope.truncated && usableModel.coverage?.tasks?.status === 'complete'
     && (!viewer || (viewer.projectId === projectKey
       && (overview.identity?.person_id == null || viewer.personId === overview.identity.person_id)))
     && sourceCount === tasks?.items?.length
-    && new Set(overview.works.map((work) => work.key)).size === overview.works.length;
+    && groupedIds.size === overview.works.length;
+
+  const sameOwnerRead = completeOwnerReads && measured && !modelNewer;
 
   function buildRow(id: string, work?: TeamWork): WorkPlanTaskRow {
     const { source, review } = facts(id, work);
@@ -425,7 +450,7 @@ export function deriveWorkPlan({
       && health?.state === 'waiting' && ['structured_wait', 'reported_ready', 'review_pending'].includes(health.reason ?? '');
     const keepHandoff = (outcome === 'approved' || (reviewed && (structuredWait || status === 'returned')))
       && !legacyAction && report?.completed === false && !beforeReview && !reviewerReport;
-    return {
+    const row: WorkPlanTaskRow = {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),
       workstreamId: work?.workstream_id ?? '__ungrouped__',
@@ -443,6 +468,10 @@ export function deriveWorkPlan({
         || awaitingProgressReport(health) ? null : cleanText(next),
       structuredWait,
     };
+    if (row.awaitingProgress && completeOwnerReads && (sameOwnerRead || restrictedActivity)
+      && usableModel.input.reviewRounds.coverage === 'complete' && review === undefined
+      && confirmedPickup(source, work)) pickups.add(row);
+    return row;
   }
 
   // Build ordered workstream groups from overview (or fall back to derived tasks when overview failed).
@@ -486,9 +515,13 @@ export function deriveWorkPlan({
     : null;
 
   const allTasks = scopedStreamIds.flatMap((id) => streamRowsById.get(id) ?? []);
-  const hasUnknownStatus = allTasks.some(unknownProgress);
+  const hasUnknownStatus = allTasks.some((row) => unknownProgress(row) && !pickups.has(row));
+  // When activity is restricted these reads have no shared clock. A newly
+  // visible task must not disappear behind a seemingly exact older total.
+  const mismatchedTasks = restrictedActivity && modelTasksComplete && tasks?.items
+    && (tasks.items.length !== groupedIds.size || tasks.items.some(task => !task.id || !groupedIds.has(task.id)));
   const allCountComplete = Boolean(
-    !orderingIncomparable
+    !mismatchedTasks && !orderingIncomparable
     && !overviewScopeFailed
     && (overview !== undefined || modelTasksComplete)
     && (!usableModel || usableModel.input.tasks.coverage === 'complete'),
@@ -496,7 +529,7 @@ export function deriveWorkPlan({
   const statusesComplete = allCountComplete && modelTasksComplete && !hasUnknownStatus;
 
   const makeFilterDetails = (filterId: WorkPlanFilterId): CountDetails<WorkPlanTaskRow> => {
-    const items = allTasks.filter((task) => matchesFilter(task, filterId));
+    const items = allTasks.filter((task) => matchesFilter(task, filterId, pickups));
     const complete = filterId === 'all' ? allCountComplete : statusesComplete;
     const unknownItems: CoverageIssue[] = complete
       ? []
@@ -527,7 +560,7 @@ export function deriveWorkPlan({
 
   const groups: WorkPlanGroup[] = scopedStreamIds.map((streamId) => {
     const tasks = streamRowsById.get(streamId) ?? [];
-    const visibleTasks = tasks.filter((task) => matchesFilter(task, activeFilter));
+    const visibleTasks = tasks.filter((task) => matchesFilter(task, activeFilter, pickups));
     return {
       id: streamId,
       title: streamTitleById.get(streamId) ?? null,
