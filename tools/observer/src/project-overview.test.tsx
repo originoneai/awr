@@ -192,7 +192,7 @@ function setupOverview({
       return json({ ok: true, result: { identity: { can_read_project_audit: audit } } });
     }
     if (goals && url.includes('/api/team/read') && JSON.parse(String(_init?.body)).query.op === 'goals.list') {
-      return json({ ok: true, result: { data: goals } });
+      return typeof goals === 'function' ? goals() : json({ ok: true, result: { data: goals } });
     }
     if (url.includes('/api/team/projects')) return json(projects);
     if (url.includes('/api/team/overview-model')) return json(model);
@@ -340,6 +340,147 @@ describe('ProjectOverview prototype structure and interactions', () => {
     const goals = await screen.findByTestId('project-delivery-goals');
     expect(goals.textContent).toContain(language === 'zh-CN' ? '已记录完成 3 / 3 件' : 'Completion recorded for 3 of 3');
     expect(goals.textContent).not.toMatch(/独立复核|真人|independent|human approval|模拟|simulated/i);
+  });
+
+  function releaseProgress(reopened: boolean, paged = false) {
+    const overview = makeRichOverview();
+    overview.works = overview.works.slice(0, 3).map((work, index) => ({
+      ...work, status: reopened && index === 2 ? 'unclaimed' : 'completed',
+    }));
+    Object.assign(overview.coverage, { works_enumerated: 3, works_total: 3 });
+    const model = makeRichModel();
+    model.input.tasks = { coverage: 'complete', items: overview.works.map(work => ({
+      id: work.key, projectId: 'demo', title: work.title, runtimeState: work.status,
+      started: work.status === 'completed', completionVerified: work.status === 'completed',
+      acceptanceCount: 1, externalWait: null,
+    })) };
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    model.input.decisions = { coverage: 'complete', items: [] };
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.activity = { coverage: 'partial', reason: 'permission-restricted', items: [] };
+    model.coverage.activity = { status: 'partial', reason: 'permission-restricted', missing: [] };
+    model.freshness.authoritative = { status: 'not_measured' };
+    const goals = { items: [{
+      goal_id: 'launch', title: '发布订单页', task_total: 3, hidden_task_count: 1,
+      tasks: overview.works.slice(0, paged ? 2 : 3).map(work => ({ work_id: work.key, status: work.status })),
+      tasks_next_cursor: paged ? 'later' : null,
+      progress: { active_tasks: 3, completed: reopened ? 2 : 3, stale_completions: 0 },
+    }] };
+    const authoritative = { status: 'measured', source_snapshot_id: 'orders', coordinator_epoch: 'active',
+      project_revision: reopened ? '10' : '9' };
+    const response = { ok: true, result: { data: goals }, freshness: { authoritative } };
+    return { overview, model, response };
+  }
+
+  it.each([false, true])('refreshes the goal total when a task reopens with restricted activity (paged: %s)', async (paged) => {
+    const initial = releaseProgress(false, paged);
+    const changed = releaseProgress(true, paged);
+    let finish!: (reply: Response) => void;
+    const refresh = new Promise<Response>(resolve => { finish = resolve; });
+    const read = vi.fn().mockReturnValueOnce(json(initial.response)).mockReturnValue(refresh);
+    const { queryClient } = setupOverview({ ...initial, goals: read });
+    const header = await screen.findByTestId('project-delivery-goals');
+    expect(header.textContent).toContain('已记录完成 3 / 3 件');
+    const key = ['team', 'overview-model', 'demo'];
+    await act(async () => { queryClient.setQueryData(key, changed.model); });
+    await waitFor(() => expect(screen.getByTestId('workstream-row-WS-FE').textContent).toContain('核验过 0'));
+    expect(header.textContent).not.toContain('3 / 3');
+    expect(read).toHaveBeenCalledTimes(2);
+    finish(json(changed.response));
+    await waitFor(() => expect(header.textContent).toContain('已记录完成 2 / 3 件'));
+    expect(header.textContent).toContain('仅统计你能查看的任务');
+    await act(async () => { queryClient.setQueryData(key, { ...changed.model, read_at_unix_ms: NOW + 5000 }); });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the authorized goal available when no task data can be read', async () => {
+    const sample = releaseProgress(false);
+    sample.model.input.tasks = { coverage: 'unread', reason: 'permission-restricted' };
+    const read = vi.fn(() => json(sample.response));
+    setupOverview({ ...sample, goals: read });
+    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('3 / 3');
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['visible conflict', 'older page'])('rejects a stale goal on first read with %s', async scenario => {
+    const paged = scenario === 'older page';
+    const initial = releaseProgress(false, paged);
+    const changed = releaseProgress(true, paged);
+    const tasks = changed.model.input.tasks.items ?? [];
+    if (paged) {
+      // A completed task outside this goal makes the old total plausible.
+      changed.model.input.tasks = { coverage: 'complete', items: [...tasks, { ...tasks[0], id: 'unrelated' }] };
+      changed.model.freshness.authoritative = { ...changed.response.freshness.authoritative, status: 'measured' };
+    } else {
+      changed.model.input.tasks = { items: tasks, coverage: 'partial', reason: 'truncated' };
+    }
+    let finish!: (reply: Response) => void;
+    const refresh = new Promise<Response>(resolve => { finish = resolve; });
+    const read = vi.fn().mockReturnValueOnce(json(initial.response)).mockReturnValue(refresh);
+    setupOverview({ ...changed, goals: read });
+    const header = await screen.findByTestId('project-delivery-goals');
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(header.textContent).not.toContain('3 / 3');
+    finish(json(changed.response));
+    await waitFor(() => expect(header.textContent).toContain('2 / 3'));
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a late goal reply hidden without repeatedly requesting an incomplete preview', async () => {
+    const initial = releaseProgress(false, true);
+    const changed = releaseProgress(true, true);
+    const read = vi.fn(() => json(initial.response));
+    const { queryClient } = setupOverview({ ...initial, goals: read });
+    const header = await screen.findByTestId('project-delivery-goals');
+    expect(header.textContent).toContain('3 / 3');
+    const goalKey = ['team', 'goals.list', 'demo'];
+    const modelKey = ['team', 'overview-model', 'demo'];
+    await act(async () => { queryClient.setQueryData(modelKey, changed.model); });
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: goalKey })).toBe(0));
+    await act(async () => { queryClient.setQueryData(modelKey, { ...changed.model, read_at_unix_ms: NOW + 5000 }); });
+    expect(header.textContent).not.toContain('3 / 3');
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => { queryClient.setQueryData(goalKey, changed.response); });
+    await waitFor(() => expect(header.textContent).toContain('2 / 3'));
+    await act(async () => { queryClient.setQueryData(goalKey, initial.response); });
+    await waitFor(() => expect(header.textContent).not.toContain('3 / 3'));
+    expect(header.textContent).toContain('完成度还没有读全');
+  });
+
+  it.each([[false, true], [true, true], [true, false]])('waits for the tasks when the newer goal arrives first (paged: %s, measured: %s)', async (paged, measured) => {
+    const initial = releaseProgress(false, paged);
+    const changed = releaseProgress(true, paged);
+    if (measured) {
+      initial.model.freshness.authoritative = { ...initial.response.freshness.authoritative, status: 'measured' };
+      changed.model.freshness.authoritative = { ...changed.response.freshness.authoritative, status: 'measured' };
+    }
+    const read = vi.fn(() => json(initial.response));
+    const { queryClient } = setupOverview({ ...initial, goals: read });
+    const header = await screen.findByTestId('project-delivery-goals');
+    expect(header.textContent).toContain('3 / 3');
+    await act(async () => { queryClient.setQueryData(['team', 'goals.list', 'demo'], changed.response); });
+    await waitFor(() => expect(header.textContent).toContain('完成度还没有读全'));
+    await act(async () => { queryClient.setQueryData(['team', 'overview-model', 'demo'], changed.model); });
+    await waitFor(() => expect(header.textContent).toContain('2 / 3'));
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a failed refresh and waits for a successful goal read', async () => {
+    const initial = releaseProgress(false, true);
+    const changed = releaseProgress(true, true);
+    const read = vi.fn().mockReturnValueOnce(json(initial.response))
+      .mockReturnValueOnce(json({ ok: false, error: { code: 'Unsupported' } }));
+    const { queryClient } = setupOverview({ ...initial, goals: read });
+    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('3 / 3');
+    await act(async () => { queryClient.setQueryData(['team', 'overview-model', 'demo'], changed.model); });
+    await waitFor(() => expect(screen.queryByTestId('project-delivery-goals')).toBeNull());
+    const key = ['team', 'goals.list', 'demo'];
+    await act(async () => { queryClient.setQueryData(key, initial.response); });
+    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('完成度还没有读全');
+    await act(async () => { queryClient.setQueryData(key, changed.response); });
+    await waitFor(() => expect(screen.getByTestId('project-delivery-goals').textContent).toContain('2 / 3'));
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it('names a single goal once and avoids zero-day or empty fractions when no work is linked', async () => {

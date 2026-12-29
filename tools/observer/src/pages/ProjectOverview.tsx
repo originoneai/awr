@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Button, Input, Tag } from 'antd';
 import type { TFunction } from 'i18next';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
@@ -33,7 +33,7 @@ import {
 } from '../components/projects/project-overview-model';
 import { goalProgressText } from '../components/projects/goal-progress';
 import { historicalState } from '../core/overview/execution';
-import { projectGoalsQueryOptions } from '../components/projects/work-plan-model';
+import { goalProgressAgreement, projectGoalsQueryOptions } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
 import {
   absoluteTimeText,
@@ -50,6 +50,7 @@ import type { DerivedTask, OverviewPart } from '../core/overview';
 import { humanText } from '../i18n/human-language';
 import { buildInboxModel, isUsableInboxModel } from '../lib/inbox-model';
 import { isAuthError } from '../lib/api';
+import { compareAuthoritative } from '../lib/contract';
 import { readClockOffsetUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { formatUnixMs } from '../lib/format';
 import { freshnessWord } from '../lib/freshness';
@@ -245,6 +246,37 @@ export function ProjectOverview({ project }: { project: string }) {
     () => mergePeriodUpdatesModel(rawModelData, periodUpdatesQuery.data),
     [rawModelData, periodUpdatesQuery.data],
   );
+  const agreement = useMemo(() => goalProgressAgreement(rawModelData, goals.data), [rawModelData, goals.data]);
+  const goalScope = JSON.stringify([project, goalCursors.at(-1)]);
+  const [paired, setPaired] = useState<{ scope: string; completions: string | null; summary: TeamFreshness['authoritative'] }>();
+  const previous = paired?.scope === goalScope ? paired : null;
+  const retried = useRef<string | null>(null);
+  const summary = agreement?.summary;
+  const sameVersion = previous && previous.summary?.project_revision === summary?.project_revision
+    && previous.summary?.source_snapshot_id === summary?.source_snapshot_id
+    && previous.summary?.coordinator_epoch === summary?.coordinator_epoch;
+  const changed = previous && agreement?.completions != null && agreement.completions !== previous.completions;
+  const regressed = previous && compareAuthoritative(previous.summary, summary) === 'keep';
+  const checkingGoals = agreement?.conflict || regressed
+    || (changed && !agreement.measured && sameVersion);
+  const goalArrivedFirst = previous && !regressed && !sameVersion && !changed && !agreement?.measured;
+  const { refetch: readGoals } = goals;
+  const settled = !revoked && modelQuery.isSuccess && goals.isSuccess && !goals.isFetching;
+  useEffect(() => {
+    if (!settled || !agreement) return;
+    if (!checkingGoals) {
+      retried.current = null;
+      if (!sameVersion || previous?.completions !== agreement.completions) {
+        setPaired({ scope: goalScope, completions: agreement.completions, summary: agreement.summary });
+      }
+      return;
+    }
+    // A continuing disagreement gets one additional read for this cursor.
+    // A settled request alone cannot establish that its result is current.
+    if (agreement.newerGoal || goalArrivedFirst || retried.current === goalScope) return;
+    retried.current = goalScope;
+    void readGoals({ cancelRefetch: false });
+  }, [settled, agreement, checkingGoals, goalScope, goalArrivedFirst, sameVersion, previous, readGoals]);
   const nowUnixMs = referenceNowUnixMs(readClockOffsetUnixMs(modelData));
   const taskOwnerName = useMemo(() => projectOwnerNames(
     modelQuery.isError || overview.isError ? undefined : modelData, overview.data,
@@ -555,7 +587,8 @@ export function ProjectOverview({ project }: { project: string }) {
       return name && readsAsName(name) ? [name] : [];
     }));
     const waiting = linked.filter((task) => task.id && waitingIds.has(task.id)).length;
-    const progress = goal.progress ? goalProgressText(goal.progress, goal.hidden_task_count ?? 0, t)
+    const progress = goal.progress && checkingGoals ? t('projectOverview.completionUnknown')
+      : goal.progress ? goalProgressText(goal.progress, goal.hidden_task_count ?? 0, t)
       : !complete ? t('projectViews.tasksPartial')
       : linked.length === 0 ? t('projectViews.noGoalTasks')
         : t('projectViews.goalTasks', { verified: linked.filter((task) => task.status === 'verified').length, total: linked.length });

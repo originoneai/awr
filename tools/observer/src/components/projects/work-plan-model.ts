@@ -1,6 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
+import { awaitingIntegrationRepair, awaitingProgressReport, followUp, historicalState, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
 import { isReviewPhase, latestCurrentReview } from '../../core/overview/review';
 import { groupWorks } from '../../core/observation';
 import { readsAsName, taskOwnerName } from '../../core/observation/owner';
@@ -45,7 +45,7 @@ export interface ProjectGoalEntry {
   title: string;
   status?: string | null;
   health?: string | null;
-  tasks?: Array<{ work_id?: string; key?: string }>;
+  tasks?: Array<{ work_id?: string; key?: string; status?: string }>;
 }
 
 export interface ProjectGoalsData {
@@ -53,6 +53,53 @@ export interface ProjectGoalsData {
   total: number;
   next_cursor: string | null;
   truncated?: boolean;
+}
+
+// A preview can disprove agreement. Only goals.list can supply the total.
+export function goalProgressAgreement(
+  model: ProjectListModel | undefined,
+  goals: TeamReadResponse<ProjectGoalsData> | undefined,
+) {
+  if (!model || !goals?.result?.data?.items || model.input.tasks.coverage === 'unread') return null;
+  const active = goals.result.data.items.filter(goal => goal.progress && !historicalState(goal.status));
+  if (!active.length) return null;
+
+  const runtime = new Map<string, boolean>();
+  for (const task of model.input.tasks.items) {
+    if (task.id && task.projectId === model.project && (typeof task.runtimeState === 'string'
+      || (task.runtimeState === null && task.started === false))) {
+      runtime.set(task.id, task.runtimeState === 'completed');
+    }
+  }
+  const previewConflict = active.some(goal => goal.tasks?.some(link => {
+    const done = runtime.get(link.work_id ?? link.key ?? '');
+    return done != null && link.status != null && link.status !== 'cancelled'
+      && done !== (link.status === 'completed');
+  }));
+  const source = model.freshness.authoritative;
+  const summary = goals.freshness?.authoritative;
+  const measured = hasAuthoritativeMeasurement(source) && hasAuthoritativeMeasurement(summary);
+  const newerGoal = measured && compareAuthoritative(summary, source) === 'keep';
+  const newerModel = measured && compareAuthoritative(source, summary) === 'keep';
+
+  // Activity restrictions can leave the model without a revision. For a
+  // partial preview watch the completion set, not the clock of each poll.
+  const incomplete = active.some(goal => goal.tasks_next_cursor || !goal.tasks || goal.tasks.some(link => !link.status));
+  const completed = [...runtime].filter(([, done]) => done).map(([id]) => id);
+  const allVisible = model.input.tasks.coverage === 'complete' && runtime.size === model.input.tasks.items.length;
+  const completions = incomplete && allVisible ? JSON.stringify(completed.sort()) : null;
+  // Even a paged goal cannot contain more closed or open work than the
+  // entire visible project. Stale receipts still have a completed runtime.
+  const outsideProject = incomplete && allVisible
+    && active.some(({ progress }) => {
+      if (!progress) return false;
+      const closed = progress.completed + progress.stale_completions;
+      return closed > completed.length || progress.active_tasks - closed > runtime.size - completed.length;
+    });
+  const conflict = previewConflict || outsideProject || model.ordering === 'incomparable'
+    || (measured && compareAuthoritative(source, summary) === 'incomparable')
+    || (incomplete && (newerGoal || newerModel));
+  return { conflict, completions, summary, newerGoal, measured };
 }
 
 export interface WorkPlanPendingBreakdown {

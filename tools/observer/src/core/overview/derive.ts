@@ -226,9 +226,13 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
   }
   // A known absence and an unread or ambiguous decision are different facts.
   const latestRoundByTask = new Map<string, OverviewReviewRound | null>();
+  const retiredApprovals = new Set<string>();
   for (const [taskId, items] of roundsByTask) {
     const latest = latestReviewRound({ ...input.reviewRounds, items }, taskId);
-    if (latest?.current === false && items.every((round) => round.current === false)) continue;
+    if (latest?.current === false && items.every((round) => round.current === false)) {
+      if (latest.state === 'approved') retiredApprovals.add(taskId);
+      continue;
+    }
     if (!latest?.current) partIssues.reviewRounds.push(issue('reviewRounds', 'latest-review-unknown', undefined, taskId));
     latestRoundByTask.set(taskId, latest?.current ? latest : null);
   }
@@ -388,7 +392,13 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
 
     if (awaitingIntegrationRepair(task)) return result('waiting');
     const submitted = submissionState(task, round);
-    if (task.report?.completed === true) {
+    // A historical delivery report can outlive its approval. With no current
+    // submission, assess a reopened task from its live waits and prerequisites.
+    const reopened = taskId != null && reviewsComplete && retiredApprovals.has(taskId)
+      && task.definitionState === 'enabled' && task.runtimeState === 'unclaimed' && task.started === false
+      && task.phase === 'delivered' && task.submittedResultAtUnixMs == null && integrated == null
+      && (task.executionHealth?.state === 'inactive' || task.executionHealth?.state === 'waiting');
+    if (task.report?.completed === true && !reopened) {
       if (submitted === false) return result('claimed');
       if (round?.current === true && round.state === 'approved'
         && round.reviewerRole === 'simulated_member_reviewer') {
