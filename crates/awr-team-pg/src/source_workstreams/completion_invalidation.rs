@@ -1,5 +1,6 @@
 //! Reopen current selections while retaining verified, explicitly fixed inputs.
 use super::*;
+use crate::{WorkstreamCommand, workstream_auth::ReaderAuthority};
 use awr_core::DeliveryVersionPolicy;
 use awr_team::DependencyAcceptanceMode;
 use serde_json::json;
@@ -362,6 +363,11 @@ pub(super) async fn apply(
     Ok(result)
 }
 
+enum SelectionChange<'a> {
+    Selected(&'a str),
+    Withdrawn(&'a ReaderAuthority, &'a WorkstreamCommand),
+}
+
 /// Propagate a same-contract upstream completion selection change to downstream consumers.
 ///
 /// - `DeliveryVersionPolicy::CurrentContract` consumers bound to an older upstream receipt
@@ -371,13 +377,17 @@ pub(super) async fn apply(
 /// - `DeliveryVersionPolicy::FixedDelivery` consumers stay valid and untouched as long as
 ///   their pinned export remains `'active'` and artifact bytes verify.
 /// - Independent workstreams with no dependency edge to `provider_work_id` are never touched.
-pub async fn apply_upstream_selection_change(
+async fn propagate_selection(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     provider_work_id: &str,
-    new_completion_id: &str,
+    change: SelectionChange<'_>,
 ) -> PgResult<Vec<Value>> {
+    let new_completion_id = match change {
+        SelectionChange::Selected(id) => Some(id),
+        SelectionChange::Withdrawn(_, _) => None,
+    };
     crate::tx::bind_workstream_scope(tx, tenant, project).await?;
     let snapshot: Option<String> = tx
         .query_opt(
@@ -466,7 +476,7 @@ pub async fn apply_upstream_selection_change(
         .await?;
 
     let mut completed_dep_receipt: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for row in &dep_rows {
         let completion_id: String = row.get(0);
         let predecessor_work: String = row.get(1);
@@ -521,19 +531,25 @@ pub async fn apply_upstream_selection_change(
 
         // CurrentContract (or same-stream): invalidated whenever the adopted or completed
         // predecessor receipt differs from new_completion_id.
-        let adoption_is_current = adopted_receipt_by_consumer
-            .get(consumer)
-            .is_some_and(|(rcpt, status)| status == "active" && rcpt == new_completion_id);
+        let adoption_is_current =
+            adopted_receipt_by_consumer
+                .get(consumer)
+                .is_some_and(|(rcpt, status)| {
+                    status == "active" && Some(rcpt.as_str()) == new_completion_id
+                });
         let completion_is_older = completed_dep_receipt
             .get(consumer)
-            .is_some_and(|(_, prev_pred)| prev_pred != new_completion_id);
-        let has_older_adoption = adopted_receipt_by_consumer
-            .get(consumer)
-            .is_some_and(|(rcpt, status)| status != "active" || rcpt != new_completion_id);
+            .is_some_and(|(_, prev_pred)| Some(prev_pred.as_str()) != new_completion_id);
+        let has_older_adoption =
+            adopted_receipt_by_consumer
+                .get(consumer)
+                .is_some_and(|(rcpt, status)| {
+                    status != "active" || Some(rcpt.as_str()) != new_completion_id
+                });
         if completion_is_older || has_older_adoption || !adoption_is_current {
             reevaluate.insert(consumer.clone());
             if let Some((completion_id, prev_pred)) = completed_dep_receipt.get(consumer)
-                && prev_pred != new_completion_id
+                && Some(prev_pred.as_str()) != new_completion_id
             {
                 stale_receipts.insert(completion_id.clone());
             }
@@ -542,53 +558,76 @@ pub async fn apply_upstream_selection_change(
         }
     }
 
-    // Build transitive propagation edges along non-fixed completion_dependencies.
+    // Follow only receipts reached from this provider. A missing fixed export
+    // on an unrelated branch is not evidence that this change invalidated it.
     for row in &dep_rows {
-        let completion_id: String = row.get(0);
         let predecessor_work: String = row.get(1);
-        let predecessor_receipt: String = row.get(2);
-        let consumer_work: String = row.get(3);
-        if predecessor_work == provider_work_id {
-            continue;
+        if predecessor_work != provider_work_id {
+            dependents.entry(row.get(2)).or_default().push(row);
         }
-        let fixed = contracts.get(&consumer_work).and_then(|c| {
-            match c.dependency_acceptance.get(&predecessor_work) {
-                Some(DependencyAcceptanceMode::CrossWorkstream(policy))
-                    if policy.version_policy == DeliveryVersionPolicy::FixedDelivery =>
-                {
-                    Some(*policy)
-                }
-                _ => None,
-            }
-        });
-        if let Some(policy) = fixed {
-            let actual = crate::cross_workstream_adoption::adopted_receipt(
-                tx,
-                tenant,
-                project,
-                &snapshot,
-                &consumer_work,
-                &predecessor_work,
-                policy,
-            )
-            .await?;
-            if actual.as_deref() != Some(predecessor_receipt.as_str()) {
-                stale_receipts.insert(completion_id);
-            }
-            continue;
-        }
-        dependents
-            .entry(predecessor_receipt)
-            .or_default()
-            .push(completion_id);
     }
 
     let mut pending: VecDeque<String> = stale_receipts.iter().cloned().collect();
     while let Some(stale_rcpt) = pending.pop_front() {
-        for downstream_rcpt in dependents.get(&stale_rcpt).into_iter().flatten() {
-            if stale_receipts.insert(downstream_rcpt.clone()) {
-                pending.push_back(downstream_rcpt.clone());
+        for edge in dependents.get(&stale_rcpt).into_iter().flatten() {
+            let downstream_rcpt: String = edge.get(0);
+            if stale_receipts.contains(&downstream_rcpt) {
+                continue;
             }
+            let predecessor: &str = edge.get(1);
+            let consumer: &str = edge.get(3);
+            if let Some(DependencyAcceptanceMode::CrossWorkstream(policy)) = contracts
+                .get(consumer)
+                .and_then(|contract| contract.dependency_acceptance.get(predecessor))
+                && policy.version_policy == DeliveryVersionPolicy::FixedDelivery
+            {
+                let actual = crate::cross_workstream_adoption::adopted_receipt(
+                    tx,
+                    tenant,
+                    project,
+                    &snapshot,
+                    consumer,
+                    predecessor,
+                    *policy,
+                )
+                .await?;
+                if actual.as_deref() == Some(stale_rcpt.as_str()) {
+                    continue;
+                }
+            }
+            stale_receipts.insert(downstream_rcpt.clone());
+            pending.push_back(downstream_rcpt);
+        }
+    }
+
+    if let SelectionChange::Withdrawn(auth, command) = change {
+        // Check the actual write set before marking any dependency invalid.
+        // A consumer may already have a binding but no completed work yet.
+        let mut targets: BTreeSet<_> = selected_completed
+            .iter()
+            .filter(|(_, receipt)| stale_receipts.contains(*receipt))
+            .map(|(work, _)| work.clone())
+            .collect();
+        let edges: Vec<_> = reevaluate.iter().cloned().collect();
+        for row in tx
+            .query(
+                "SELECT downstream_work_id FROM awr_team.dependency_bindings
+             WHERE tenant_id=$1 AND project_id=$2 AND upstream_work_id=$3
+               AND downstream_work_id=ANY($4) AND valid",
+                &[&tenant, &project, &provider_work_id, &edges],
+            )
+            .await?
+        {
+            targets.insert(row.get(0));
+        }
+        for work in targets {
+            let completed = selected_completed
+                .get(&work)
+                .is_some_and(|id| stale_receipts.contains(id));
+            crate::workstream_command::reopen::check_consumer(
+                tx, tenant, project, auth, command, &work, completed,
+            )
+            .await?;
         }
     }
 
@@ -662,6 +701,23 @@ pub async fn apply_upstream_selection_change(
 }
 
 impl crate::SourceStore {
+    pub(crate) async fn withdraw_selection_in_tx(
+        tx: &Transaction<'_>,
+        tenant: &str,
+        project: &str,
+        auth: &ReaderAuthority,
+        command: &WorkstreamCommand,
+    ) -> PgResult<Vec<Value>> {
+        propagate_selection(
+            tx,
+            tenant,
+            project,
+            &command.work_id,
+            SelectionChange::Withdrawn(auth, command),
+        )
+        .await
+    }
+
     /// Transactional hook for same-contract upstream completion selection changes
     /// (callable directly from completion finalization and PG integration tests).
     pub async fn apply_upstream_selection_change_in_tx(
@@ -671,8 +727,14 @@ impl crate::SourceStore {
         provider_work_id: &str,
         new_completion_id: &str,
     ) -> PgResult<Vec<Value>> {
-        apply_upstream_selection_change(tx, tenant, project, provider_work_id, new_completion_id)
-            .await
+        propagate_selection(
+            tx,
+            tenant,
+            project,
+            provider_work_id,
+            SelectionChange::Selected(new_completion_id),
+        )
+        .await
     }
 
     /// Acquire the project coordination lock and selectively propagate an upstream
@@ -693,12 +755,12 @@ impl crate::SourceStore {
             &[&tenant, &project],
         )
         .await?;
-        let result = apply_upstream_selection_change(
+        let result = propagate_selection(
             &tx,
             tenant,
             project,
             provider_work_id,
-            new_completion_id,
+            SelectionChange::Selected(new_completion_id),
         )
         .await?;
         tx.commit().await?;

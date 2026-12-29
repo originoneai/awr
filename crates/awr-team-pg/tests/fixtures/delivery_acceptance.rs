@@ -27,6 +27,14 @@ impl SourceFixture {
     }
 
     pub async fn new_with_extra(simulated: bool, extra: Option<&str>) -> Self {
+        Self::new_with_contract(simulated, extra, &[]).await
+    }
+
+    pub async fn new_with_contract(
+        simulated: bool,
+        extra: Option<&str>,
+        hard_rules: &[&str],
+    ) -> Self {
         let path =
             std::env::temp_dir().join(format!("awr-delivery-acceptance-{}", awr_core::Id::new()));
         std::fs::create_dir_all(path.join("docs")).unwrap();
@@ -40,6 +48,11 @@ impl SourceFixture {
             ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY
         } else {
             POLICY
+        };
+        let rules = if hard_rules.is_empty() {
+            String::new()
+        } else {
+            format!("\n    hard_rules: {}", json!(hard_rules))
         };
         std::fs::write(
             root.0.join("ledger.yaml"),
@@ -74,7 +87,7 @@ work_items:
     title: Reviewed package
     status: planned
     workstream: alpha
-    goals: [alpha]
+    goals: [alpha]{rules}
     acceptance: [verified]
     paths: [src/api]
     depends_on: []

@@ -284,6 +284,16 @@ pub(super) async fn resolve(
     {
         return Err(PgError::ReviewRequired);
     }
+    crate::workstream_command::require_after_reopen(
+        tx,
+        tenant,
+        project,
+        &set.work_id,
+        Some(execution_id.as_str()),
+        &request.evidence_id,
+        Some(request.review_round_id.as_str()),
+    )
+    .await?;
     let current =
         crate::governance::current_binding(tx, tenant, project, &auth.snapshot, &set.work_id)
             .await?;

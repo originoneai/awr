@@ -629,6 +629,41 @@ pub(crate) async fn authorize_planning_suggestion(
     Ok(())
 }
 
+/// A correction may touch downstream tasks. Keep the exact upstream
+/// delegation even if an earlier, narrower grant also covers a consumer.
+pub(crate) async fn require_correction_scope(
+    tx: &tokio_postgres::Transaction<'_>,
+    auth: &ReaderAuthority,
+    project: &str,
+    session: Option<&str>,
+    work: &str,
+    stream: awr_core::Id,
+) -> PgResult<()> {
+    if !actor_requires_explicit_delegation(&auth.actor_kind) {
+        return Ok(());
+    }
+    let id = auth.delegation_id.as_deref().ok_or(PgError::Forbidden)?;
+    let now: i64 = tx
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",
+            &[],
+        )
+        .await?
+        .get(0);
+    let candidates = effective_delegations(tx, auth, project, session, now).await?;
+    if candidates.iter().any(|candidate| {
+        candidate.grant.id == id
+            && candidate.actions.contains(&Action::DeliveryFinalize)
+            && candidate
+                .grant
+                .covers_task(project, work, Some(&stream.to_string()))
+    }) {
+        Ok(())
+    } else {
+        Err(PgError::Forbidden)
+    }
+}
+
 async fn effective_delegations(
     tx: &tokio_postgres::Transaction<'_>,
     auth: &ReaderAuthority,

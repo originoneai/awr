@@ -575,6 +575,184 @@ async fn delivered_flags(f: &SourceFixture) -> Value {
     })
 }
 
+#[tokio::test]
+async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execution() {
+    let f = Box::pin(SourceFixture::new_with_contract(
+        false,
+        None,
+        &["Keep the published package format compatible with existing consumers."],
+    ))
+    .await;
+    let assert_complete = |prepared: &Value| {
+        assert_eq!(
+            prepared["data"]["context_complete"], true,
+            "Incomplete package context: {}",
+            prepared["data"]["completeness_reasons"]
+        );
+    };
+    let completed = Box::pin(f.finalize("deliver-package")).await;
+    assert_eq!(
+        completed["delivery_candidate_digest"],
+        f.f.request.candidate_digest
+    );
+    let lease = f.take("publish-package", "source").await;
+    let publication =
+        f.f.store
+            .process_sync_intent(TENANT, PROJECT, WORKER, &lease, 60)
+            .await
+            .unwrap();
+    assert_eq!(publication["data"]["phase"], "confirmed");
+    let before = delivered_flags(&f).await;
+    assert_eq!(before["candidate_current"], true);
+    assert_eq!(before["integration_current_binding"], true);
+    assert_eq!(before["neutral_selected_current"], true);
+    assert!(before["neutral_current_facts"].as_u64().unwrap() > 0);
+
+    let reads = &f.f.reads;
+    let commands = reads.commands();
+    let session_version = |token: &'static str, id: &'static str| async move {
+        let mut inspect = query("session.inspect");
+        inspect.session_id = Some(id.into());
+        let view = reads.query(TENANT, PROJECT, token, inspect).await.unwrap();
+        let session = &view["data"]["items"][0];
+        assert_eq!(session["session_id"], id);
+        session["session_version"].clone()
+    };
+    // Declare the client in the original developer session before its lease is retired.
+    let mut q = query("work.prepare");
+    q.work_id = Some("a".into());
+    q.session_id = Some("session-a".into());
+    let previous = reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    assert_complete(&previous);
+    let checkpoint = command(
+        &previous,
+        "record-package-delivery",
+        "session.checkpoint",
+        json!({
+            "session_id":"session-a",
+            "expected_session_version":session_version(A, "session-a").await,
+            "context_hash":previous["data"]["context_hash"],
+            "next_action":"Check for requested changes to the delivered package.",
+            "open_loops":[],
+            "client_info":{"product":"Package builder"},
+        }),
+    );
+    let saved = Box::pin(commands.execute(TENANT, PROJECT, A, checkpoint))
+        .await
+        .unwrap();
+    let developer = &saved["receipt"]["data"];
+
+    // This issuer can finalize deliveries, but initially lacks the supervisor duty.
+    let prepared = prepare(reads, SUPERVISOR, "a").await;
+    let args = json!({
+        "session_id": "session-supervisor",
+        "expected_session_version": session_version(SUPERVISOR, "session-supervisor").await,
+        "expected_work_version": prepared["data"]["runtime"]["work_version"],
+        "expected_completion_id": completed["receipt_id"],
+        "reason": "Correct the missing unit in the package report.",
+    });
+    let denied = command(
+        &prepared,
+        "deliverer-correction",
+        "delivery.reopen",
+        args.clone(),
+    );
+    assert!(matches!(
+        Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR, denied)).await,
+        Err(PgError::Forbidden)
+    ));
+    f.f.admin
+        .execute(
+            "UPDATE awr_team.project_memberships SET business_roles=$3
+             WHERE tenant_id=$1 AND project_id=$2 AND actor_id='supervisor'",
+            &[&TENANT, &PROJECT, &json!(["supervisor", "deliverer"])],
+        )
+        .await
+        .unwrap();
+    let reopened = integration_fixture::run(
+        reads,
+        SUPERVISOR,
+        "supervised-correction",
+        "delivery.reopen",
+        args,
+    )
+    .await;
+    assert_eq!(reopened["previous_completion_id"], completed["receipt_id"]);
+    assert_eq!(reopened["state"], "unclaimed");
+    let after = delivered_flags(&f).await;
+    assert_eq!(after["neutral_selected_current"], false);
+    assert_eq!(after["neutral_current_facts"], 0);
+    assert_eq!(after["candidate_current"], false);
+    assert_eq!(after["integration_current_binding"], false);
+    assert_eq!(after["integration_state"], "confirmed");
+    assert_eq!(after["review_current_candidate"], Value::Null);
+    assert_review_binding(&f, true, false).await;
+    assert!(matches!(
+        Box::pin(f.try_finalize("reuse-withdrawn-package")).await,
+        Err(PgError::EvidenceInvalid)
+    ));
+
+    // The prior execution remains in the session history without blocking a fresh claim.
+    let mut observe = q.clone();
+    observe.op = "work.observe".into();
+    let observed = reads.query(TENANT, PROJECT, A, observe).await.unwrap();
+    let data = &observed["data"];
+    assert_eq!(data["execution"]["execution_id"], completed["execution_id"]);
+    assert_eq!(data["session_execution"], Value::Null);
+    assert_eq!(
+        data["collaboration"]["candidate"]["retired_by_reopen"],
+        true
+    );
+    assert_eq!(data["guidance"]["action"]["op"], "claim.acquire");
+    let current = reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    assert_complete(&current);
+    assert_eq!(
+        current["data"]["runtime"]["selected_completion_id"],
+        Value::Null
+    );
+    assert_eq!(current["data"]["guidance"]["action"]["op"], "claim.acquire");
+    let acquire = command(
+        &current,
+        "claim-correction",
+        "claim.acquire",
+        json!({
+            "session_id":developer["session_id"],
+            "expected_session_version":developer["session_version"],
+            "expected_work_version":current["data"]["runtime"]["work_version"],
+            "ttl_seconds":600,
+        }),
+    );
+    let acquired = Box::pin(commands.execute(TENANT, PROJECT, A, acquire))
+        .await
+        .unwrap();
+    let claim = &acquired["receipt"]["data"];
+    assert_ne!(claim["claim_id"], f.f.selection.claim_id);
+    assert_ne!(claim["fence"], f.f.selection.fence);
+    let next = reads.query(TENANT, PROJECT, A, q).await.unwrap();
+    assert_complete(&next);
+    let action = &next["data"]["guidance"]["action"];
+    assert_eq!(action["op"], "execution.prepare");
+    let mut base = action["command_base"].clone();
+    assert_eq!(
+        base["args"]["expected_session_version"],
+        developer["session_version"]
+    );
+    assert_eq!(base["args"]["claim_id"], claim["claim_id"]);
+    assert_eq!(base["args"]["expected_fence"], claim["fence"]);
+    base["request_id"] = json!("prepare-correction");
+    base["args"]["input_digest"] = json!(INPUT);
+    base["args"]["declared_scope"] = json!(["src/api"]);
+    let result =
+        Box::pin(commands.execute(TENANT, PROJECT, A, serde_json::from_value(base).unwrap()))
+            .await
+            .unwrap();
+    assert_eq!(result["execution_authorized"], false);
+    let execution = &result["receipt"]["data"];
+    assert_eq!(execution["state"], "prepared");
+    assert_eq!(execution["session_id"], developer["session_id"]);
+    assert_ne!(execution["execution_id"], completed["execution_id"]);
+}
+
 /// A work that was integrated, completed and written back stays current when a later source
 /// activation leaves its contract alone, and goes stale when the activation changes it. The
 /// reads follow the contract of the work, not the project snapshot id. A work still in flight

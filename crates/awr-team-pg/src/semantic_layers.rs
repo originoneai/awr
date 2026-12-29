@@ -91,6 +91,7 @@ const LAYERS: &[Layer] = &[
             "review.return",
             "review.decide",
             "work.complete",
+            "delivery.reopen",
         ],
         without_team_operation: &[
             Gap {

@@ -2041,6 +2041,12 @@ async fn require_legacy_scope(
         )
         .await?
         .get(0);
+    if crate::workstream_command::reopen::last_reopen(tx, tenant, project, work)
+        .await?
+        .is_some()
+    {
+        return Err(PgError::EvidenceInvalid);
+    }
     if let Some(snapshot) = snapshot
         && crate::governance::current_binding(tx, tenant, project, &snapshot, work)
             .await?

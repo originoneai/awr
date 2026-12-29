@@ -584,6 +584,19 @@ pub(super) fn authorized(
     mut hint: Value,
 ) -> Value {
     use awr_team::Action;
+    if hint["code"] == "inspect_completion"
+        && super::inbox::permits(
+            auth,
+            Action::DeliveryFinalize,
+            "delivery.reopen",
+            stream,
+            work,
+        )
+    {
+        hint["action"]["note"] = json!(
+            "Inspect the completion. If a correction is needed under unchanged requirements, read work.prepare and use delivery.reopen with the current completion, work version and reason. Otherwise select further work through work.next."
+        );
+    }
     if hint["code"] == "assignment"
         && crate::delegation_auth::assignment_read_authority(auth, stream, work).is_ok()
     {

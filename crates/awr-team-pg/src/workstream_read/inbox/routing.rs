@@ -16,10 +16,15 @@ pub(super) fn revalidation_notice(
         "export_revoked" => "the pinned cross-workstream export was revoked",
         "upstream_contract_changed" => "the upstream current_contract work changed its contract",
         "upstream_selection_changed" => {
-            "the upstream current_contract work selected a newer completion"
+            "the adopted version is no longer available as the current upstream delivery"
         }
         "artifact_unavailable" => "the adopted artifact bytes or digest are no longer verifiable",
         _ => "a previously satisfied dependency requires explicit revalidation",
+    };
+    let note = if invalidation_reason == "upstream_selection_changed" {
+        "Check the current upstream delivery. If no approved export is available, wait for the provider. Verify and adopt the current export before continuing."
+    } else {
+        "Inspect the exact dependency invalidation reason and explicitly re-adopt a current approved export before continuing."
     };
     json!({
         "code": REVALIDATION_EVENT_KIND,
@@ -37,7 +42,7 @@ pub(super) fn revalidation_notice(
                 "work_id": work,
                 "workstream_id": stream
             },
-            "note": "Inspect the exact dependency invalidation reason and explicitly re-adopt a current approved export before continuing."
+            "note": note
         },
         "recheck_on": "dependency, export, adoption, source or permission changes"
     })
@@ -370,6 +375,10 @@ mod tests {
         assert_eq!(notice["execution_authorized"], false);
         assert_eq!(notice["automatic_resume"], false);
         assert_eq!(notice["action"]["op"], "dependencies.list");
+        let basis = notice["because"][0].as_str().unwrap();
+        let note = notice["action"]["note"].as_str().unwrap();
+        assert!(basis.contains("no longer available"));
+        assert!(note.contains("wait for the provider"));
 
         let data = json!({
             "work_id": "consumer-current",

@@ -686,6 +686,7 @@ pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
         "work.rework" => DeliverySubmitAndRequestReview,
         "work.complete"
         | "delivery.finalize"
+        | "delivery.reopen"
         | "delivery.integration.prepare"
         | "delivery.integration.reject_prepared"
         | "delivery.export.publish"
@@ -939,6 +940,7 @@ pub(crate) fn command_authority(op: &str) -> Option<DomainAuthority> {
         | "review.decide"
         | "work.complete"
         | "delivery.finalize"
+        | "delivery.reopen"
         | "delivery.export.publish"
         | "delivery.export.revoke"
         | "delivery.release.record"
@@ -989,6 +991,14 @@ pub(crate) fn authorize_command(
     op: &str,
     phase: CommandAuthPhase,
 ) -> PgResult<()> {
+    if op == "delivery.reopen"
+        && !auth
+            .business_roles
+            .as_ref()
+            .is_some_and(|roles| roles.contains(&awr_team::BusinessRole::Supervisor))
+    {
+        return Err(PgError::Forbidden);
+    }
     if op.starts_with("lesson.")
         && (auth.actor_kind != "agent"
             || (op == "lesson.promote"

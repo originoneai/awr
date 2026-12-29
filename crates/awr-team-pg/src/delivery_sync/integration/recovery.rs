@@ -1069,15 +1069,27 @@ impl DeliverySyncStore {
         id: Option<&str>,
     ) -> PgResult<std::collections::BTreeMap<String, Value>> {
         // The carry across snapshots below repeats completion::carried_across_snapshots.
+        // A rejection still tells the owner why a revision is needed after
+        // reacquiring a lease. It is never a confirmation. A later explicit
+        // correction ends that advice as well as any earlier approval.
         let row = tx.query("SELECT DISTINCT ON (i.work_id) i.id,i.state,r.execution_id,
             coalesce((s.source_snapshot_id=$4
-                OR (EXISTS(SELECT 1 FROM awr_team.work_runtime wr
-                     WHERE (wr.tenant_id,wr.project_id,wr.scope_id,wr.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
-                       AND wr.state='completed' AND wr.selected_completion_id IS NOT NULL)
+                OR (wr.state='completed' AND wr.selected_completion_id IS NOT NULL
                   AND EXISTS(SELECT 1 FROM awr_team.work_contracts oc
                      WHERE (oc.tenant_id,oc.project_id,oc.scope_id,oc.work_id,oc.snapshot_id)
                        =(s.tenant_id,s.project_id,s.scope_id,s.work_id,s.source_snapshot_id)
                        AND oc.contract_hash=wc.contract_hash)))
+              AND (wr.last_fence=s.fence OR (i.state='rejected' AND NOT EXISTS (
+                  SELECT 1 FROM awr_team.events b
+                  WHERE b.tenant_id=i.tenant_id AND b.project_id=i.project_id AND b.event_type='delivery.reopen'
+                    AND (b.work_id=i.work_id OR b.payload_json->'reopened_consumers' @>
+                        jsonb_build_array(jsonb_build_object('work_id',i.work_id)))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM awr_team.events v
+                        WHERE (v.tenant_id,v.project_id,v.work_id)=(s.tenant_id,s.project_id,s.work_id)
+                          AND v.event_type='delivery.candidate.select' AND v.project_revision>b.project_revision
+                          AND v.payload_json->>'candidate_digest'=s.binding_digest
+                          AND v.payload_json->>'selection_version'=s.selection_version::text))))
               AND s.ownership_version=o.ownership_version
               AND ($5 = '' OR cl.coordinator_epoch = $5)
               AND c.body_json->'binding'->>'contract_hash'=wc.contract_hash
@@ -1104,6 +1116,7 @@ impl DeliverySyncStore {
             c.work_id,c.candidate_id,c.candidate_version
         FROM awr_team.delivery_integration_intents i
         LEFT JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
+        LEFT JOIN awr_team.work_runtime wr ON (wr.tenant_id,wr.project_id,wr.scope_id,wr.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
         LEFT JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.id)=(s.tenant_id,s.project_id,s.claim_id)
         LEFT JOIN awr_team.delivery_candidates c ON (c.tenant_id,c.project_id,c.binding_digest)=(s.tenant_id,s.project_id,s.binding_digest)
         LEFT JOIN awr_team.workstream_snapshot_ownership o ON (o.tenant_id,o.project_id,o.work_id,o.scope_id)=(s.tenant_id,s.project_id,s.work_id,s.scope_id) AND o.snapshot_id=$4
@@ -1321,6 +1334,8 @@ impl DeliverySyncStore {
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.projects p ON (p.tenant_id,p.id)=(i.tenant_id,i.project_id)
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
+                 JOIN awr_team.work_runtime wr ON (wr.tenant_id,wr.project_id,wr.scope_id,wr.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
+                   AND wr.last_fence=s.fence
                  JOIN awr_team.delivery_candidates c ON (c.tenant_id,c.project_id,c.binding_digest)=(s.tenant_id,s.project_id,s.binding_digest)
                  LEFT JOIN awr_team.delivery_connectors dc ON (dc.tenant_id,dc.project_id,dc.id)=(i.tenant_id,i.project_id,i.connector_id)
                  LEFT JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(i.tenant_id,i.project_id,i.confirmation_fact_id)

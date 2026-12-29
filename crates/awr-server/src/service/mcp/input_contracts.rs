@@ -426,7 +426,21 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         sources.push(json!({"fields":["reply"],"source":"caller_observed_answer_or_withdrawal",
             "rule":"Answer or withdraw only the exact selected question. General chat consent cannot answer another question. Wait for the service receipt before reporting a confirmed outcome."}));
     }
-    if has(&["expected_responsibility_version", "expected_work_version"]) {
+    if op == "delivery.reopen" {
+        classified.extend(
+            ["expected_work_version", "expected_completion_id", "reason"].map(str::to_owned),
+        );
+        sources.push(json!({
+            "fields":["expected_work_version","expected_completion_id"],"read_op":"work.prepare",
+            "pointers":{"expected_work_version":"/data/runtime/work_version",
+                "expected_completion_id":"/data/runtime/selected_completion_id"},
+            "freshness":"Use the completed work's current selection and version from the same read as the header. If the selection changed, reassess the correction. For an uncertain result, check command.inspect with the original request_id first."
+        }));
+        sources.push(json!({
+            "fields":["reason"],"source":"caller_observed_business_request",
+            "rule":"A supervisor with delivery.finalize must explain what needs correction. Reopening requires new evidence for the work and completed downstream work that follows its current version. Follow each contract’s execution and review requirements. Valid fixed deliveries remain pinned."
+        }));
+    } else if has(&["expected_responsibility_version", "expected_work_version"]) {
         classified.extend(
             ["expected_responsibility_version", "expected_work_version"].map(str::to_owned),
         );
@@ -722,7 +736,7 @@ mod tests {
         let catalog = super::super::catalog();
         assert_eq!(
             WorkstreamQuery::OPERATIONS.len() + WorkstreamCommand::OPERATIONS.len(),
-            120
+            121
         );
         for (tool, operations) in [
             ("awr_team_query", WorkstreamQuery::OPERATIONS),
@@ -738,6 +752,67 @@ mod tests {
                 assert!(bytes < 49_152, "{tool}/{op}: {bytes}");
             }
         }
+    }
+
+    #[test]
+    fn reopening_binds_the_current_completion_and_requires_a_bounded_reason() {
+        let value = contract("awr_team_command", "delivery.reopen");
+        let args = &value["schema"]["properties"]["args"];
+        assert_eq!(args["additionalProperties"], false);
+        assert_eq!(
+            args["required"],
+            json!([
+                "session_id",
+                "expected_session_version",
+                "expected_work_version",
+                "expected_completion_id",
+                "reason"
+            ])
+        );
+        assert_eq!(args["properties"].as_object().unwrap().len(), 5);
+        assert_eq!(
+            value["value_sources"]["unclassified_required_fields"],
+            json!([])
+        );
+        assert!(
+            value["value_sources"]["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|source| {
+                    source["read_op"] == "work.prepare"
+                        && source["pointers"]["expected_work_version"]
+                            == "/data/runtime/work_version"
+                        && source["pointers"]["expected_completion_id"]
+                            == "/data/runtime/selected_completion_id"
+                })
+        );
+        let check =
+            |input: &Value| super::super::input_diagnostics::shape_issue(input, args, "/args");
+        let valid = json!({"session_id":"session","expected_session_version":"1",
+            "expected_work_version":"4","expected_completion_id":"receipt",
+            "reason":"雪".repeat(1365) + "!"});
+        assert!(check(&valid).is_none());
+        for (key, invalid) in [
+            ("expected_work_version", json!("0")),
+            ("expected_completion_id", json!("receipt\n")),
+            ("expected_completion_id", json!("雪".repeat(43))),
+            ("reason", json!(" \n\t")),
+            ("reason", json!("reason\0")),
+            ("reason", json!("雪".repeat(1366))),
+        ] {
+            let mut input = valid.clone();
+            input[key] = invalid;
+            assert_eq!(
+                check(&input).unwrap()["invalid_field"],
+                format!("/args/{key}")
+            );
+        }
+        let mut spoofed = valid;
+        spoofed["actor_id"] = json!("private-sentinel");
+        let issue = check(&spoofed).unwrap();
+        assert_eq!(issue["constraint"], "unexpected_field");
+        assert!(!issue.to_string().contains("private-sentinel"));
     }
 
     #[test]
