@@ -1,3 +1,4 @@
+import { completionCountsForTasks, incompleteWorkScope, rowOutcome, workProgress } from './work-progress';
 import type { CompletionCounts } from '../display/CompletionBar';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
@@ -455,29 +456,11 @@ function deriveReviewMetric(
   };
 }
 
-function completionCountsForTasks(
-  tasks: readonly DerivedTask[],
-  tasksComplete: boolean,
-): CompletionCounts | null {
-  if (!tasksComplete) return null;
-  if (tasks.some((task) => task.status === 'unknown')) return null;
-  let verified = 0;
-  let reported = 0;
-  let inProgress = 0;
-  let notStarted = 0;
-  for (const task of tasks) {
-    if (task.status === 'verified') verified += 1;
-    else if (task.status === 'claimed') reported += 1;
-    else if (task.status === 'ready' || task.status === 'planned') notStarted += 1;
-    else inProgress += 1;
-  }
-  return { verified, reported, inProgress, notStarted };
-}
-
 function deriveWorkstreams(
   overview: TeamOverviewResponse | undefined,
   derived: OverviewDerivation | null,
   tasksComplete: boolean,
+  model: ProjectListModel | undefined,
 ): ProjectOverviewWorkstream[] {
   if (!overview) return [];
   const grouped = groupWorks(overview.works ?? [], overview.workstreams ?? []);
@@ -489,6 +472,8 @@ function deriveWorkstreams(
 
   const streamOrder: string[] = [];
   const streamTasks = new Map<string, DerivedTask[]>();
+  let progress: ReturnType<typeof workProgress> | undefined;
+  const approved = new Set<DerivedTask>();
   for (const stream of overview.workstreams ?? []) {
     if (!stream.id || streamTasks.has(stream.id)) continue;
     streamOrder.push(stream.id);
@@ -519,6 +504,13 @@ function deriveWorkstreams(
         integrated: null,
       },
     };
+    // Keep the original status for verification, delivery and risk. Only
+    // the progress bar needs to distinguish open work from an unread task.
+    if (derivedTask.status === 'unknown' && derivedTask.unknownReasons.includes('verification-incomplete')) {
+      progress ??= workProgress(overview.project, overview, model, tasksComplete);
+      const { source, review } = progress.facts(work.key, work);
+      if (rowOutcome(derivedTask.status, source, review) === 'approved') approved.add(derivedTask);
+    }
     streamTasks.get(streamId)!.push(derivedTask);
   }
 
@@ -530,7 +522,10 @@ function deriveWorkstreams(
       id: streamId,
       title: grouped.titles[streamId] ?? null,
       tasks,
-      counts: completionCountsForTasks(tasks, tasksComplete && derived !== null),
+      counts: completionCountsForTasks(
+        tasks.map((task) => ({ status: task.status, outcome: approved.has(task) ? 'approved' : null })),
+        tasksComplete && derived !== null,
+      ),
       blockedTasks,
     };
   });
@@ -923,9 +918,9 @@ export function deriveProjectOverview({
     }
     : decisionsRaw;
 
-  const workstreams = deriveWorkstreams(overview, derived, tasksComplete);
-  const overviewScopeFailed = Boolean(
-    overview && (overview.coverage.scope.status === 'failed' || overview.coverage.failed > 0 || overview.coverage.truncated),
+  const overviewScopeFailed = incompleteWorkScope(overview);
+  const workstreams = deriveWorkstreams(
+    overview?.project === projectKey ? overview : undefined, derived, tasksComplete && !overviewScopeFailed, usableModel,
   );
   const workstreamCount = !overview || overviewScopeFailed ? null : workstreams.length;
 
