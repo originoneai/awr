@@ -174,10 +174,20 @@ async fn unmapped_simulated_receipt_does_not_unlock_ordinary_member_navigation()
 
 #[tokio::test]
 async fn explicit_simulated_dependency_drives_normal_intake_execution_and_completion() {
+    complete_consumer_with_selected_input(false).await;
+}
+
+#[tokio::test]
+async fn consumer_completion_must_match_the_receipt_used_at_execution_start() {
+    complete_consumer_with_selected_input(true).await;
+}
+
+async fn complete_consumer_with_selected_input(replace_upstream: bool) {
     use sha2::Digest;
     let (_g, admin, db, store) = setup().await;
     seed_simulated_members(&admin, &db).await;
-    let upstream = complete_simulated_upstream(&store).await;
+    let original = simulated_evidence(&store).await;
+    let upstream = finalize_simulated_input(&store, &original).await;
     let mut consumer = dependency_consumer(&admin).await;
     consumer.codec = WorkContract::CODEC_V5.into();
     consumer.completion_policy = SIMULATED_POLICY.into();
@@ -227,6 +237,7 @@ async fn explicit_simulated_dependency_drives_normal_intake_execution_and_comple
         "execution_id":intent["execution_id"],"expected_execution_version":intent["execution_version"],
         "expected_work_version":p["data"]["runtime"]["work_version"],"execution_mode":"caller_managed",
     })).await;
+    assert_eq!(started["dependency_receipts"], json!([["a", upstream["receipt_id"]]]));
     let output = hex_encode(&sha2::Sha256::digest(b"integrated artifact"));
     on_work(&store, A, "c", "consumer-report", "execution.report", json!({
         "session_id":session,"expected_session_version":"1","execution_id":intent["execution_id"],
@@ -259,6 +270,32 @@ async fn explicit_simulated_dependency_drives_normal_intake_execution_and_comple
     .await;
     let mut complete = completion_args(&evidence);
     complete["session_id"] = json!(finalizer_session);
+    if replace_upstream {
+        // Re-review the same bytes. The new receipt is valid, but it was not
+        // the input to this consumer's execution.
+        let round = open_simulated(
+            &store, &original, RUNNER, "session-runner", "second-upstream-review",
+        ).await;
+        run(&store, REVIEWER_TOKEN, "second-decision", "review.decide", args(&round)).await;
+        let replacement = run(
+            &store, RUNNER, "second-release", "delivery.finalize", completion_args(&original),
+        ).await;
+        assert_ne!(replacement["receipt_id"], upstream["receipt_id"]);
+        let request = command(
+            &prepare(&store, RUNNER, "c").await,
+            "consumer-after-replacement",
+            "work.complete",
+            complete,
+        );
+        let outcome = store.commands().execute(TENANT, PROJECT, RUNNER, request).await;
+        assert!(matches!(outcome, Err(PgError::EvidenceInvalid)), "{outcome:?}");
+        let links = admin.query(
+            "SELECT 1 FROM awr_team.completion_dependencies WHERE predecessor_completion_id=$1",
+            &[&replacement["receipt_id"].as_str().unwrap()],
+        ).await.unwrap();
+        assert!(links.is_empty());
+        return;
+    }
     let request = command(
         &prepare(&store, RUNNER, "c").await,
         "consumer-stale-complete",

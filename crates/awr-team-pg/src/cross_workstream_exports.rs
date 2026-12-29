@@ -255,11 +255,7 @@ async fn proof(
     {
         return Err(PgError::EvidenceInvalid);
     }
-    if contract
-        .dependency_acceptance
-        .values()
-        .any(|m| matches!(m, DependencyAcceptanceMode::CrossWorkstream(_)))
-    {
+    if !contract.required_dependencies.is_empty() {
         let links: std::collections::BTreeMap<String, String> = tx
             .query("SELECT predecessor_work_id,predecessor_completion_id FROM awr_team.completion_dependencies
                 WHERE tenant_id=$1 AND project_id=$2 AND completion_id=$3", &[&tenant,&project,&receipt])

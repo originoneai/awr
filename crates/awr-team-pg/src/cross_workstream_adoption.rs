@@ -269,14 +269,48 @@ pub(crate) async fn require_execution_inputs(
     execution: Option<&str>,
     dependencies: &[(String, String)],
 ) -> PgResult<()> {
-    if !contract
-        .dependency_acceptance
-        .values()
-        .any(|mode| matches!(mode, DependencyAcceptanceMode::CrossWorkstream(_)))
-    {
+    if contract.required_dependencies.is_empty() {
         return Ok(());
     }
-    let execution = execution.ok_or(PgError::EvidenceInvalid)?;
+    // Unexecuted, same-stream human confirmations have no admission record.
+    // Any result that cites an execution must use that execution's exact inputs.
+    let Some(execution) = execution else {
+        if contract
+            .dependency_acceptance
+            .values()
+            .any(|mode| matches!(mode, DependencyAcceptanceMode::CrossWorkstream(_)))
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
+        return Ok(());
+    };
+    if !execution_inputs_current(
+        tx,
+        tenant,
+        project,
+        consumer,
+        contract,
+        execution,
+        dependencies,
+    )
+    .await?
+    {
+        return Err(PgError::EvidenceInvalid);
+    }
+    Ok(())
+}
+
+/// Only a verified receipt replacement is a change of eligibility.
+/// An incomplete admission cannot be treated as a settled historical effect.
+pub(crate) async fn execution_inputs_current(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    consumer: &str,
+    contract: &WorkContract,
+    execution: &str,
+    dependencies: &[(String, String)],
+) -> PgResult<bool> {
     let rows = tx.query(
         "SELECT o.result_json,e.contract_hash,e.input_digest,e.ownership_version,e.workstream_id,e.session_id
          FROM awr_team.operations o JOIN awr_team.executions e
@@ -303,11 +337,60 @@ pub(crate) async fn require_execution_inputs(
         || receipt["workstream_id"] != json!(r.get::<_, Option<String>>(4))
         || receipt["data"]["session_id"] != json!(r.get::<_, Option<String>>(5))
         || receipt["data"]["input_digest"] != json!(r.get::<_, Option<String>>(2))
-        || receipt["data"]["dependency_receipts"] != json!(dependencies)
     {
         return Err(PgError::EvidenceInvalid);
     }
-    Ok(())
+    let changed = replaced_inputs(
+        &contract.required_dependencies,
+        &receipt["data"]["dependency_receipts"],
+        dependencies,
+    )?;
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    for (work, id) in changed {
+        if tx
+            .query_opt(
+                "SELECT 1 FROM awr_team.completion_receipts
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND id=$4 AND scope_id='main'",
+                &[&tenant, &project, &work, &id],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
+    }
+    Ok(false)
+}
+
+// Dependency order is not part of the contract hash. Compare whole pairs
+// without silently folding duplicated or missing inputs into a map.
+fn replaced_inputs(
+    required: &[String],
+    admission: &Value,
+    expected: &[(String, String)],
+) -> PgResult<Vec<(String, String)>> {
+    let mut actual: Vec<(String, String)> =
+        serde_json::from_value(admission.clone()).map_err(|_| PgError::EvidenceInvalid)?;
+    let mut current = expected.to_vec();
+    let mut keys = required.to_vec();
+    keys.sort_unstable();
+    actual.sort_unstable();
+    current.sort_unstable();
+    for items in [&actual, &current] {
+        if items.iter().map(|(key, _)| key).ne(keys.iter())
+            || items.iter().any(|(_, id)| id.trim().is_empty())
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
+    }
+    let changed: Vec<_> = actual
+        .into_iter()
+        .zip(current)
+        .filter_map(|(prior, now)| (prior != now).then_some(prior))
+        .collect();
+    Ok(changed)
 }
 
 /// Diagnose the exact reason a pinned cross-workstream export/adoption is invalid
@@ -517,4 +600,34 @@ pub(crate) async fn dependency_streams_match(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn dependency_order_does_not_change_the_consumed_versions() {
+        let required = vec!["b".into(), "a".into()];
+        let current = vec![("b".into(), "two".into()), ("a".into(), "one".into())];
+        let check = |data: Value| replaced_inputs(&required, &data, &current);
+        assert!(
+            check(json!([["a", "one"], ["b", "two"]]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            check(json!([["a", "older"], ["b", "two"]])).unwrap(),
+            vec![("a".into(), "older".into())]
+        );
+        for invalid in [
+            json!(null),
+            json!([["a", "one"]]),
+            json!([["a", "one"], ["a", "two"]]),
+            json!([["a", ""], ["b", "two"]]),
+            json!([["c", "one"], ["b", "two"]]),
+        ] {
+            assert!(matches!(check(invalid), Err(PgError::EvidenceInvalid)));
+        }
+    }
 }

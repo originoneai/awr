@@ -474,6 +474,32 @@ pub(super) async fn resolve(
         });
         facts.push(json!({"fact_id":fact_id,"generation":generation.to_string(),"envelope_digest":hash(&json!(envelope))?}));
     }
+    let inputs_current = if contract.required_dependencies.is_empty() {
+        true
+    } else {
+        let (covered, inputs) = crate::review::required_dependencies_covered(
+            tx,
+            tenant,
+            project,
+            &set.work_id,
+            "main",
+            &serde_json::to_value(&contract).map_err(|_| PgError::SourceDivergence)?,
+        )
+        .await?;
+        if !covered {
+            return Err(PgError::MissingDependency);
+        }
+        crate::cross_workstream_adoption::execution_inputs_current(
+            tx,
+            tenant,
+            project,
+            &set.work_id,
+            &contract,
+            &execution_id,
+            &inputs,
+        )
+        .await?
+    };
     if failed_check {
         return Ok(None);
     }
@@ -526,6 +552,9 @@ pub(super) async fn resolve(
     if operator_recorded_integration {
         binding["trust_level"] = json!("operator_recorded");
         binding["automatically_verified"] = json!(false);
+    }
+    if !inputs_current {
+        return Err(PgError::PreconditionsChanged);
     }
     Ok(Some(Eligibility {
         candidate,
