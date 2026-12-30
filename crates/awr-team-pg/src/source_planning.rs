@@ -224,7 +224,10 @@ fn map_team(err: awr_team::TeamError) -> PgError {
 
 // The optional wire assertion still names the authenticated account. Only the
 // live project delegation can identify the member responsible for an agent.
-async fn planning_member(tx: &Transaction<'_>, auth: &ReaderAuthority) -> PgResult<String> {
+pub(super) async fn planning_member(
+    tx: &Transaction<'_>,
+    auth: &ReaderAuthority,
+) -> PgResult<String> {
     if !crate::delegation_auth::actor_requires_explicit_delegation(&auth.actor_kind) {
         return Ok(auth.actor_id.clone());
     }
@@ -241,6 +244,58 @@ async fn planning_member(tx: &Transaction<'_>, auth: &ReaderAuthority) -> PgResu
     .ok_or(PgError::Forbidden)
 }
 
+// A separate approval grant on another client must not let the same member
+// approve a draft written with edit-only authority. Resolve the writer's live
+// approval rights separately so the edit grant and its attribution stay intact.
+async fn effective_draft_policy(
+    tx: &Transaction<'_>,
+    auth: &ReaderAuthority,
+    candidate: &PlanningCandidate,
+    mut policy: OrdinaryPlanningSelfApprovePolicy,
+) -> PgResult<OrdinaryPlanningSelfApprovePolicy> {
+    if policy.allow_self_approve_ordinary {
+        let mut approver = auth.clone();
+        let permission = async {
+            crate::delegation_auth::authorize_project_action(
+                tx,
+                &mut approver,
+                &candidate.project_id,
+                awr_team::Action::PlanningApprove,
+            )
+            .await?;
+            authorize_candidate_readable_scope(
+                tx,
+                &approver,
+                &auth.tenant_id,
+                &candidate.project_id,
+                candidate,
+            )
+            .await?;
+            Ok(planning_member(tx, &approver).await? == planning_member(tx, auth).await?)
+        }
+        .await;
+        policy.allow_self_approve_ordinary = match permission {
+            Ok(same_member) => same_member,
+            Err(PgError::Forbidden) => false,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(policy)
+}
+
+// Earlier versions stored the requested policy without checking whether the
+// writer could approve. Keep the original request for retry comparison, but
+// require another member for any outstanding decision on those drafts.
+pub(super) fn stored_draft_policy(
+    raw: Value,
+    requested: Option<bool>,
+) -> PgResult<OrdinaryPlanningSelfApprovePolicy> {
+    let mut policy: OrdinaryPlanningSelfApprovePolicy =
+        serde_json::from_value(raw).map_err(|e| PgError::Protocol(e.to_string()))?;
+    policy.allow_self_approve_ordinary &= requested == Some(true);
+    Ok(policy)
+}
+
 // Retain the creator and the editor of this revision as separate facts.
 // Check both account and member, including drafts with an old account-only pin.
 async fn contributed_to_draft(
@@ -248,10 +303,14 @@ async fn contributed_to_draft(
     tenant: &str,
     candidate: &PlanningCandidate,
     editor: &str,
+    editor_member: Option<&str>,
     actor: &str,
     member: &str,
 ) -> PgResult<bool> {
-    if actor == candidate.author_actor_id || actor == editor || member == candidate.author_person_id
+    if actor == candidate.author_actor_id
+        || actor == editor
+        || member == candidate.author_person_id
+        || editor_member == Some(member)
     {
         return Ok(true);
     }
@@ -288,7 +347,7 @@ pub(crate) async fn check_planning_approval(
     let row = tx
         .query_opt(
             "SELECT c.self_approve_policy_json, h.actor_id, a.approver_actor_id,
-                a.approver_person_id, a.self_approved
+                a.approver_person_id, a.self_approved, h.editor_person_id, c.requested_allow_self_approve_ordinary
          FROM awr_team.planning_candidates c
          JOIN awr_team.planning_approvals a
            ON (a.tenant_id,a.project_id,a.candidate_id,a.draft_revision,a.candidate_digest) =
@@ -306,8 +365,7 @@ pub(crate) async fn check_planning_approval(
         )
         .await?
         .ok_or(PgError::StaleApproval)?;
-    let policy: OrdinaryPlanningSelfApprovePolicy =
-        serde_json::from_value(row.get(0)).map_err(|_| PgError::StaleApproval)?;
+    let policy = stored_draft_policy(row.get(0), row.get(6)).map_err(|_| PgError::StaleApproval)?;
     if policy.allow_self_approve_ordinary {
         return Ok(());
     }
@@ -320,7 +378,8 @@ pub(crate) async fn check_planning_approval(
     if row.get::<_, bool>(4)
         || (reviewer.kind() == "agent"
             && reviewer.active_person().map(|(id, _)| id) != Some(member))
-        || contributed_to_draft(tx, tenant, candidate, row.get(1), actor, member).await?
+        || contributed_to_draft(tx, tenant, candidate, row.get(1), row.get(5), actor, member)
+            .await?
     {
         return Err(PgError::StaleApproval);
     }
@@ -337,6 +396,14 @@ fn json_string_list(v: &Value) -> PgResult<Vec<String>> {
                 .ok_or_else(|| PgError::Protocol("expected string in json array".into()))
         })
         .collect()
+}
+
+impl DraftCandidateCreate {
+    fn requested_policy(&self) -> OrdinaryPlanningSelfApprovePolicy {
+        self.self_approve_policy
+            .clone()
+            .unwrap_or_else(OrdinaryPlanningSelfApprovePolicy::ordinary_default)
+    }
 }
 
 impl SourceStore {
@@ -546,17 +613,6 @@ impl SourceStore {
         .await?;
         let (baseline_digest, baseline_epoch) =
             current_baseline(&tx, tenant_id, project_id).await?;
-        let policy = create
-            .self_approve_policy
-            .clone()
-            .unwrap_or_else(OrdinaryPlanningSelfApprovePolicy::ordinary_default);
-        ensure_independent_review_not_downgraded(
-            "independent_review",
-            &policy.delivery_completion_policy,
-        )
-        .map_err(map_team)?;
-        attested_actor_person(&auth.actor_id, create.author_person_id.as_deref())
-            .map_err(map_team)?;
         let candidate_id = create
             .predetermined_candidate_id
             .clone()
@@ -590,8 +646,8 @@ impl SourceStore {
                 tenant_id, project_id, id, author_person_id, author_actor_id, author_client_id,
                 baseline_digest, baseline_epoch, draft_revision, candidate_digest, state,
                 changes_json, suggestion_ids, allowed_spec_roots, project_goal_keys,
-                self_approve_policy_json, delivery_completion_policy)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'drafting',$11,$12,$13,$14,$15,$16)",
+                self_approve_policy_json, delivery_completion_policy, requested_allow_self_approve_ordinary)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'drafting',$11,$12,$13,$14,$15,$16,$17)",
             &[
                 &tenant_id,
                 &project_id,
@@ -609,6 +665,7 @@ impl SourceStore {
                 &goals,
                 &policy_json,
                 &policy.delivery_completion_policy,
+                &create.requested_policy().allow_self_approve_ordinary,
             ],
         )
         .await?;
@@ -620,8 +677,8 @@ impl SourceStore {
             candidate.draft_revision as i32,
             &digest,
             &changes_json,
-            &auth.actor_id,
-            &auth.client_id,
+            &auth,
+            None,
         )
         .await?;
         for sid in &candidate.suggestion_ids {
@@ -640,6 +697,7 @@ impl SourceStore {
             "candidate_digest": digest,
             "state": "drafting",
             "diff": diff,
+            "self_approve_policy": policy,
             "hard_delete_history_allowed": false,
             "forge_completion_via_status_allowed": false
         });
@@ -672,6 +730,26 @@ impl SourceStore {
         candidate_id: &str,
         changes: Vec<DraftChange>,
     ) -> PgResult<Value> {
+        self.edit_planning_candidate_bound(
+            tenant_id,
+            project_id,
+            bearer,
+            candidate_id,
+            changes,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn edit_planning_candidate_bound(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        bearer: &str,
+        candidate_id: &str,
+        changes: Vec<DraftChange>,
+        reservation: Option<(&str, i32)>,
+    ) -> PgResult<Value> {
         let mut client = self.connect().await?;
         crate::check_schema(&client).await?;
         let tx = client
@@ -687,10 +765,17 @@ impl SourceStore {
             awr_team::Action::PlanningEditDraft,
         )
         .await?;
-        lock_candidate(&tx, tenant_id, project_id, candidate_id).await?;
+        let prior = lock_candidate(&tx, tenant_id, project_id, candidate_id).await?;
+        // Edits can tighten the current policy but never re-enable self-approval.
         let candidate =
             prepare_candidate_edit(&tx, tenant_id, project_id, &auth, candidate_id, changes)
                 .await?;
+        if reservation.is_some_and(|(_, revision)| {
+            revision.checked_add(1) != Some(candidate.draft_revision as i32)
+        }) {
+            return Err(PgError::PreconditionsChanged);
+        }
+        let policy = effective_draft_policy(&tx, &auth, &candidate, prior).await?;
         let baseline_digest = candidate.baseline_digest.clone();
         let baseline_epoch = candidate.baseline_epoch.clone();
         let digest = candidate.candidate_digest().map_err(map_team)?;
@@ -699,7 +784,9 @@ impl SourceStore {
         tx.execute(
             "UPDATE awr_team.planning_candidates SET
                 draft_revision=$4, candidate_digest=$5, state='drafting',
-                changes_json=$6, baseline_digest=$7, baseline_epoch=$8,
+                changes_json=$6, baseline_digest=$7, baseline_epoch=$8, self_approve_policy_json=$9,
+                requested_allow_self_approve_ordinary=COALESCE(requested_allow_self_approve_ordinary,
+                    (self_approve_policy_json->>'allow_self_approve_ordinary')::boolean),
                 updated_at=clock_timestamp()
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[
@@ -711,6 +798,7 @@ impl SourceStore {
                 &changes_json,
                 &baseline_digest,
                 &baseline_epoch,
+                &json!(policy),
             ],
         )
         .await?;
@@ -722,8 +810,8 @@ impl SourceStore {
             candidate.draft_revision as i32,
             &digest,
             &changes_json,
-            &auth.actor_id,
-            &auth.client_id,
+            &auth,
+            reservation.map(|(id, _)| id),
         )
         .await?;
         let impacts = load_impacts(&tx, tenant_id, project_id, &candidate).await?;
@@ -734,6 +822,7 @@ impl SourceStore {
             "candidate_digest": digest,
             "state": "drafting",
             "prior_approval_cleared": true,
+            "self_approve_policy": policy,
             "diff": diff
         });
         {
@@ -783,17 +872,19 @@ impl SourceStore {
         authorize_candidate_readable_scope(&tx, &auth, tenant_id, project_id, &candidate).await?;
         let impacts = load_impacts(&tx, tenant_id, project_id, &candidate).await?;
         let diff = build_candidate_diff(&candidate, impacts).map_err(map_team)?;
-        let source = tx
-            .query_opt(
-                "SELECT s.source_ref_json FROM awr_team.projects p
-                 JOIN awr_team.source_snapshots s ON s.tenant_id=p.tenant_id
+        let row = tx
+            .query_one(
+                "SELECT s.source_ref_json, c.self_approve_policy_json, c.requested_allow_self_approve_ordinary
+                 FROM awr_team.planning_candidates c
+                 JOIN awr_team.projects p ON p.tenant_id=c.tenant_id AND p.id=c.project_id
+                 LEFT JOIN awr_team.source_snapshots s ON s.tenant_id=p.tenant_id
                    AND s.project_id=p.id AND s.id=p.active_snapshot_id
-                 WHERE p.tenant_id=$1 AND p.id=$2",
-                &[&tenant_id, &project_id],
+                 WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3",
+                &[&tenant_id, &project_id, &candidate_id],
             )
             .await?;
-        let binding = source.and_then(|row| {
-            let source_ref: Value = row.get(0);
+        let policy = stored_draft_policy(row.get(1), row.get(2))?;
+        let binding = row.get::<_, Option<Value>>(0).and_then(|source_ref| {
             source_ref
                 .get("sole_source")
                 .filter(|value| !value.is_null())
@@ -812,6 +903,7 @@ impl SourceStore {
             "draft_revision": candidate.draft_revision,
             "diff": diff,
             "approval": candidate.approval,
+            "self_approve_policy": policy,
         });
         tx.commit().await?;
         let package_capacity = super::writeback::candidate_package_capacity(
@@ -886,7 +978,7 @@ impl SourceStore {
         .await?;
         let row = tx
             .query_opt(
-                "SELECT c.self_approve_policy_json, c.delivery_completion_policy, h.actor_id
+                "SELECT c.self_approve_policy_json, c.delivery_completion_policy, h.actor_id, h.editor_person_id, c.requested_allow_self_approve_ordinary
                  FROM awr_team.planning_candidates c
                  JOIN awr_team.planning_candidate_history h
                    ON (h.tenant_id,h.project_id,h.candidate_id,h.draft_revision) =
@@ -898,8 +990,7 @@ impl SourceStore {
             .ok_or_else(|| PgError::Protocol("planning candidate not found".into()))?;
         let policy_json: Value = row.get(0);
         let delivery_policy: String = row.get(1);
-        let policy: OrdinaryPlanningSelfApprovePolicy =
-            serde_json::from_value(policy_json).map_err(|e| PgError::Protocol(e.to_string()))?;
+        let policy = stored_draft_policy(policy_json, row.get(4))?;
         let mut candidate = load_candidate(&tx, tenant_id, project_id, candidate_id).await?;
         authorize_candidate_readable_scope(&tx, &auth, tenant_id, project_id, &candidate).await?;
         // Do not copy a caller-supplied person into the approver scope. That
@@ -936,6 +1027,7 @@ impl SourceStore {
             tenant_id,
             &candidate,
             row.get(2),
+            row.get(3),
             &auth.actor_id,
             &scope.person_id,
         )
@@ -1541,14 +1633,15 @@ async fn append_history(
     draft_revision: i32,
     digest: &str,
     changes_json: &Value,
-    actor_id: &str,
-    client_id: &str,
+    auth: &ReaderAuthority,
+    edit_request_id: Option<&str>,
 ) -> PgResult<()> {
+    let editor = planning_member(tx, auth).await?;
     tx.execute(
         "INSERT INTO awr_team.planning_candidate_history(
             tenant_id, project_id, candidate_id, draft_revision, candidate_digest,
-            changes_json, actor_id, client_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            changes_json, actor_id, client_id, editor_person_id, edit_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         &[
             &tenant_id,
             &project_id,
@@ -1556,8 +1649,10 @@ async fn append_history(
             &draft_revision,
             &digest,
             &changes_json,
-            &actor_id,
-            &client_id,
+            &auth.actor_id,
+            &auth.client_id,
+            &editor,
+            &edit_request_id,
         ],
     )
     .await?;
@@ -1569,19 +1664,17 @@ async fn lock_candidate(
     tenant_id: &str,
     project_id: &str,
     candidate_id: &str,
-) -> PgResult<()> {
+) -> PgResult<OrdinaryPlanningSelfApprovePolicy> {
     let row = tx
         .query_opt(
-            "SELECT id FROM awr_team.planning_candidates
+            "SELECT self_approve_policy_json, requested_allow_self_approve_ordinary FROM awr_team.planning_candidates
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3
              FOR UPDATE",
             &[&tenant_id, &project_id, &candidate_id],
         )
-        .await?;
-    if row.is_none() {
-        return Err(PgError::Protocol("planning candidate not found".into()));
-    }
-    Ok(())
+        .await?
+        .ok_or_else(|| PgError::Protocol("planning candidate not found".into()))?;
+    stored_draft_policy(row.get(0), row.get(1))
 }
 
 pub(super) async fn load_candidate(
@@ -1752,7 +1845,8 @@ pub(super) async fn existing_candidate_for_create(
                     c.suggestion_ids, c.allowed_spec_roots, c.project_goal_keys,
                     c.self_approve_policy_json,
                     COALESCE(h.changes_json,
-                             CASE WHEN c.draft_revision = 1 THEN c.changes_json END)
+                             CASE WHEN c.draft_revision = 1 THEN c.changes_json END),
+                    c.requested_allow_self_approve_ordinary
              FROM awr_team.planning_candidates c
              LEFT JOIN awr_team.planning_candidate_history h
                ON h.tenant_id = c.tenant_id AND h.project_id = c.project_id
@@ -1766,10 +1860,7 @@ pub(super) async fn existing_candidate_for_create(
     };
     attested_actor_person(&auth.actor_id, create.author_person_id.as_deref()).map_err(map_team)?;
     let person = planning_member(tx, auth).await?;
-    let policy = create
-        .self_approve_policy
-        .clone()
-        .unwrap_or_else(OrdinaryPlanningSelfApprovePolicy::ordinary_default);
+    let policy = create.requested_policy();
     let goals = if create.project_goal_keys.is_empty() {
         vec!["delivery".to_owned()]
     } else {
@@ -1792,7 +1883,13 @@ pub(super) async fn existing_candidate_for_create(
     if row.get::<_, Value>(9) != json_of(serde_json::to_value(&goals))? {
         differs_in.push("project_goal_keys");
     }
-    if row.get::<_, Value>(10) != json_of(serde_json::to_value(&policy))? {
+    // Compare the original intent, even after a stricter edit or delegation change.
+    let mut original: OrdinaryPlanningSelfApprovePolicy =
+        serde_json::from_value(row.get(10)).map_err(|e| PgError::Protocol(e.to_string()))?;
+    if let Some(allow) = row.get(12) {
+        original.allow_self_approve_ordinary = allow;
+    }
+    if original != policy {
         differs_in.push("self_approve_policy");
     }
     // Before delegated planning identities were recorded, both author fields
@@ -1823,6 +1920,7 @@ pub(super) async fn existing_candidate_for_create(
         "draft_revision": draft_revision,
         "candidate_digest": candidate_digest,
         "state": state,
+        "self_approve_policy": stored_draft_policy(row.get(10), row.get(12))?,
         "resumed": true,
     })))
 }
@@ -1837,10 +1935,7 @@ pub(super) async fn prepare_candidate_create(
 ) -> PgResult<(PlanningCandidate, OrdinaryPlanningSelfApprovePolicy)> {
     let (baseline_digest, baseline_epoch) = current_baseline(tx, tenant_id, project_id).await?;
     let known = known_work(tx, tenant_id, project_id).await?;
-    let policy = create
-        .self_approve_policy
-        .clone()
-        .unwrap_or_else(OrdinaryPlanningSelfApprovePolicy::ordinary_default);
+    let policy = create.requested_policy();
     ensure_independent_review_not_downgraded(
         "independent_review",
         &policy.delivery_completion_policy,
@@ -1877,6 +1972,7 @@ pub(super) async fn prepare_candidate_create(
     };
     validate_candidate(&candidate, &base_view).map_err(map_team)?;
     authorize_candidate_writable_scope(tx, auth, tenant_id, project_id, &candidate).await?;
+    let policy = effective_draft_policy(tx, auth, &candidate, policy).await?;
     Ok((candidate, policy))
 }
 

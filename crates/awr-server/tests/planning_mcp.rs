@@ -64,8 +64,11 @@ fn http() -> reqwest::Client {
         .unwrap()
 }
 async fn connect(server: &Server, token: &str) -> Client {
+    connect_with_http(server, token, http()).await
+}
+async fn connect_with_http(server: &Server, token: &str, client: reqwest::Client) -> Client {
     let transport = StreamableHttpClientTransport::with_client(
-        http(),
+        client,
         StreamableHttpClientTransportConfig::with_uri(format!("{}/one/mcp", server.url))
             .auth_header(token),
     );
@@ -696,7 +699,8 @@ async fn planning_draft_create_reusing_a_candidate_id_refuses_a_different_reques
     .await;
     assert_eq!(
         retried["result"],
-        json!({"candidate_id":"cand-mcp","draft_revision":1,"candidate_digest":digest,"state":"drafting","resumed":true})
+        json!({"candidate_id":"cand-mcp","draft_revision":1,"candidate_digest":digest,"state":"drafting","resumed":true,
+            "self_approve_policy": OrdinaryPlanningSelfApprovePolicy::ordinary_default()})
     );
 
     // Different changes under the same candidate id are refused, not reported as applied.
@@ -2665,7 +2669,14 @@ async fn generated_package_above_upload_file_limit_activates_through_http_and_mc
     let bound = registered_planning_source(&source).await;
     grow_registered_ledger(&bound.root, 605, 1_200);
     let server = start(read).await;
-    let client = connect(&server, A).await;
+    // This checks package capacity and exact replay, including a full rebuild
+    // of 605 tasks in debug mode. Keep ordinary requests on the short timeout.
+    let package_http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let client = connect_with_http(&server, A, package_http).await;
     let selection = reviewed_mcp_draft(&client, "SIZE-ACTIVATION").await;
     let body = json!({"protocol_version":1,"request_id":"generated-package-size-activation",
         "candidate_id":selection["candidate_id"],"candidate_digest":selection["candidate_digest"],
@@ -3118,17 +3129,10 @@ async fn mcp_publication_selection_case() {
 
 // A person's second agent is a different execution identity, not a second
 // planning reviewer. Exercise the same scope correction through the MCP server.
-#[tokio::test]
-async fn planning_scope_change_needs_another_member_when_self_approval_is_disabled() {
-    Box::pin(member_scope_change()).await;
-}
-
-async fn member_scope_change() {
-    let (_guard, admin, db, read) = Box::pin(setup()).await;
-    let config = common::with_app_role(&common::test_config(), &db);
-    let source = awr_team_pg::SourceStore::from_config(config.clone());
-    let bound = Box::pin(registered_planning_source(&source)).await;
-    let authorizations = awr_team_pg::AuthorizationStore::from_config(config);
+async fn member_grants(
+    admin: &tokio_postgres::Client,
+    authorizations: &awr_team_pg::AuthorizationStore,
+) {
     admin.batch_execute("
         UPDATE awr_team.actors SET kind='agent' WHERE tenant_id='reader-tenant';
         INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
@@ -3188,6 +3192,43 @@ async fn member_scope_change() {
             })).unwrap()
         }).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn planning_scope_change_needs_another_member_when_self_approval_is_disabled() {
+    Box::pin(member_scope_change(Some(false))).await;
+}
+
+#[tokio::test]
+async fn planning_without_approval_authority_keeps_the_members_other_agent_out_by_default() {
+    Box::pin(member_scope_change(None)).await;
+}
+
+#[tokio::test]
+async fn approval_without_candidate_read_access_cannot_opt_into_self_approval() {
+    Box::pin(member_scope_change(Some(true))).await;
+}
+
+async fn member_scope_change(requested: Option<bool>) {
+    let (_guard, admin, db, read) = Box::pin(setup()).await;
+    let config = common::with_app_role(&common::test_config(), &db);
+    let source = awr_team_pg::SourceStore::from_config(config.clone());
+    let bound = Box::pin(registered_planning_source(&source)).await;
+    let authorizations = awr_team_pg::AuthorizationStore::from_config(config);
+    Box::pin(member_grants(&admin, &authorizations)).await;
+    if requested == Some(true) {
+        // An approval grant without permission to inspect the candidate is
+        // insufficient. The read grant of the editing delegation cannot be pooled.
+        authorizations.issue(TENANT, PROJECT, &awr_core::IssueAuthorizationRequest {
+            request_key:"approve-without-read".into(),
+            authorization:serde_json::from_value(json!({
+                "id":"partial", "authorizer_person_id":"lee","responsible_person_id":"lee",
+                "subject_kind":"agent","subject_id":"agent","client_id":"cli-a","binding_id":"binding-agent",
+                "actions":["approve_planning"],"scope":{"kind":"project","project_id":PROJECT},
+                "status":"active","verifiable_capabilities":[],"self_reported_skill_hints":[],"created_at_ms":1001
+            })).unwrap()
+        }).await.unwrap();
+    }
     Box::pin(check_legacy_approval(&source, &admin)).await;
     let server = start(read).await;
     let author = connect(&server, A).await;
@@ -3206,20 +3247,24 @@ async fn member_scope_change() {
     before.completion_policy = contract["completion_policy"].as_str().unwrap().into();
     let mut after = before.clone();
     after.scope_paths.push("tests".into());
-    let mut policy = OrdinaryPlanningSelfApprovePolicy::ordinary_default();
-    policy.allow_self_approve_ordinary = false;
-    let created = call(
-        &author,
-        "awr_team_planning_draft",
-        json!({
-            "protocol_version":1,"request_id":"extend-scope","mode":"create",
-            "changes":[DraftChange{op:DraftOpKind::EditFields,before:Some(before),after}],
-            "project_goal_keys":["alpha","private-beta"],"allowed_spec_roots":["src","tests"],
-            "self_approve_policy":policy
-        }),
-        false,
-    )
-    .await;
+    let mut request = json!({
+        "protocol_version":1,"request_id":"extend-scope","mode":"create",
+        "changes":[DraftChange{op:DraftOpKind::EditFields,before:Some(before),after}],
+        "project_goal_keys":["alpha","private-beta"],"allowed_spec_roots":["src","tests"]
+    });
+    if let Some(allow) = requested {
+        let mut policy = OrdinaryPlanningSelfApprovePolicy::ordinary_default();
+        policy.allow_self_approve_ordinary = allow;
+        request["self_approve_policy"] = json!(policy);
+    }
+    let created = call(&author, "awr_team_planning_draft", request.clone(), false).await;
+    let effective = json!({
+        "allow_self_approve_ordinary":false,
+        "delivery_completion_policy":"independent_review"
+    });
+    assert_eq!(created["result"]["self_approve_policy"], effective);
+    let repeated = call(&author, "awr_team_planning_draft", request.clone(), false).await;
+    assert_eq!(repeated["result"], created["result"]);
     let id = &created["result"]["candidate_id"];
     let digest = &created["result"]["candidate_digest"];
     let approve = |request: &str| json!({"protocol_version":1,"request_id":request,"candidate_id":id,"candidate_digest":digest});
@@ -3231,6 +3276,12 @@ async fn member_scope_change() {
     )
     .await;
     assert_eq!(preview["diff"]["candidate_digest"], *digest);
+    assert_eq!(preview["self_approve_policy"], effective);
+    request["request_id"] = json!("original-intent");
+    request["candidate_id"] = id.clone();
+    let resumed = call(&author, "awr_team_planning_draft", request, false).await;
+    assert_eq!(resumed["result"]["resumed"], true);
+    assert_eq!(resumed["result"]["candidate_digest"], *digest);
     let unchanged = mcp_activation_facts(&admin).await;
     let denied = call(
         &other_agent,
@@ -3324,9 +3375,94 @@ async fn member_scope_change() {
 
 // Seed the account-only identity fields of a pre-upgrade draft. Its creator
 // must still be able to recover it, but publication needs independent evidence.
+#[tokio::test]
+async fn editing_an_ordinary_draft_pins_the_editor_and_keeps_the_initial_request() {
+    let (_guard, admin, db, _) = Box::pin(setup()).await;
+    let config = common::with_app_role(&common::test_config(), &db);
+    let source = awr_team_pg::SourceStore::from_config(config.clone());
+    let _bound = Box::pin(registered_planning_source(&source)).await;
+    let authorizations = awr_team_pg::AuthorizationStore::from_config(config);
+    Box::pin(member_grants(&admin, &authorizations)).await;
+    // Sam has both permissions on one client, through two independent grants.
+    authorizations.issue(TENANT, PROJECT, &awr_core::IssueAuthorizationRequest {
+        request_key: "edit-grant".into(),
+        authorization: serde_json::from_value(json!({
+            "id":"grant-extra", "authorizer_person_id":"lee","responsible_person_id":"sam",
+            "subject_kind":"agent","subject_id":"reviewer","client_id":"cli-b","binding_id":"binding-reviewer",
+            "actions":["inspect","edit_planning"],"scope":{"kind":"project","project_id":PROJECT},
+            "status":"active","verifiable_capabilities":[],"self_reported_skill_hints":[],"created_at_ms":1001
+        })).unwrap()
+    }).await.unwrap();
+    let mut work = draft("review-scope");
+    work.workstream = Some("alpha".into());
+    let create = awr_team_pg::DraftCandidateCreate {
+        changes: vec![DraftChange {
+            op: DraftOpKind::CreateTask,
+            before: None,
+            after: work,
+        }],
+        suggestion_ids: vec![],
+        allowed_spec_roots: vec!["specs".into()],
+        project_goal_keys: vec!["delivery".into()],
+        self_approve_policy: None,
+        author_person_id: None,
+        predetermined_candidate_id: Some("proposal".into()),
+    };
+    let original = source
+        .create_planning_candidate(TENANT, PROJECT, B, &create)
+        .await
+        .unwrap();
+    assert_eq!(
+        original["self_approve_policy"]["allow_self_approve_ordinary"],
+        true
+    );
+    let mut changes = create.changes.clone();
+    changes[0].after.title = "Check regional availability".into();
+    let edit = source
+        .edit_planning_candidate(TENANT, PROJECT, A, "proposal", changes.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        edit["self_approve_policy"]["allow_self_approve_ordinary"],
+        false
+    );
+    let resumed = source
+        .create_planning_candidate(TENANT, PROJECT, B, &create)
+        .await
+        .unwrap();
+    assert_eq!(resumed["resumed"], true);
+    assert_eq!(resumed["candidate_digest"], edit["candidate_digest"]);
+    assert_eq!(resumed["self_approve_policy"], edit["self_approve_policy"]);
+    // Reassign the editing Agent. Lee's other Agent remains a contributor.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.person_agent_bindings SET person_id='sam' WHERE id='binding-agent'",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        source
+            .approve_planning_candidate(
+                TENANT,
+                PROJECT,
+                NONE,
+                "proposal",
+                edit["candidate_digest"].as_str().unwrap(),
+                None
+            )
+            .await,
+        Err(awr_team_pg::PgError::Forbidden)
+    ));
+    changes[0].after.title = "Confirm availability with the regional office".into();
+    let latest = source
+        .edit_planning_candidate(TENANT, PROJECT, B, "proposal", changes)
+        .await
+        .unwrap();
+    assert_eq!(latest["self_approve_policy"], edit["self_approve_policy"]);
+    assert_ne!(latest["candidate_digest"], edit["candidate_digest"]);
+}
+
 async fn check_legacy_approval(source: &awr_team_pg::SourceStore, admin: &tokio_postgres::Client) {
-    let mut policy = OrdinaryPlanningSelfApprovePolicy::ordinary_default();
-    policy.allow_self_approve_ordinary = false;
     let mut task = draft("LEGACY");
     task.workstream = Some("alpha".into());
     let create = awr_team_pg::DraftCandidateCreate {
@@ -3338,7 +3474,7 @@ async fn check_legacy_approval(source: &awr_team_pg::SourceStore, admin: &tokio_
         suggestion_ids: vec![],
         allowed_spec_roots: vec!["specs".into()],
         project_goal_keys: vec!["delivery".into()],
-        self_approve_policy: Some(policy),
+        self_approve_policy: None,
         author_person_id: Some("agent".into()),
         predetermined_candidate_id: Some("legacy-plan".into()),
     };
@@ -3346,7 +3482,34 @@ async fn check_legacy_approval(source: &awr_team_pg::SourceStore, admin: &tokio_
         .create_planning_candidate(TENANT, PROJECT, A, &create)
         .await
         .unwrap();
-    admin.batch_execute("UPDATE awr_team.planning_candidates SET author_person_id=author_actor_id WHERE id='legacy-plan'").await.unwrap();
+    // An old permissive policy does not prove that the original writer
+    // held a matching approval grant when this version was written.
+    admin.batch_execute("UPDATE awr_team.planning_candidates SET author_person_id=author_actor_id,
+        requested_allow_self_approve_ordinary=NULL,
+        self_approve_policy_json=jsonb_set(self_approve_policy_json,'{allow_self_approve_ordinary}','true')
+        WHERE id='legacy-plan';
+        UPDATE awr_team.planning_candidate_history SET editor_person_id=NULL WHERE candidate_id='legacy-plan'").await.unwrap();
+    let preview = source
+        .preview_planning_candidate(TENANT, PROJECT, B, "legacy-plan")
+        .await
+        .unwrap();
+    assert_eq!(
+        preview["self_approve_policy"]["allow_self_approve_ordinary"],
+        false
+    );
+    assert!(matches!(
+        source
+            .approve_planning_candidate(
+                TENANT,
+                PROJECT,
+                NONE,
+                "legacy-plan",
+                candidate["candidate_digest"].as_str().unwrap(),
+                None
+            )
+            .await,
+        Err(awr_team_pg::PgError::Forbidden)
+    ));
     let retry = source
         .create_planning_candidate(TENANT, PROJECT, A, &create)
         .await

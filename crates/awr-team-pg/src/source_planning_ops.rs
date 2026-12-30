@@ -976,15 +976,27 @@ impl SourceStore {
                 placeholder,
             } => (domain_id, placeholder),
         };
+        let mut reservation = None;
         if req.mode == "edit" {
+            let pre_revision = placeholder
+                .get("pre_revision")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    PgError::Protocol(
+                        "reserved draft edit is missing pre_revision; refusing to apply it twice"
+                            .into(),
+                    )
+                })?;
+            reservation = Some((req.request_id.as_str(), pre_revision));
             if let Some(replay) = self
                 .replay_applied_draft_edit(
                     tenant_id,
                     project_id,
                     bearer,
                     &domain_id,
-                    &placeholder,
-                    &req.changes,
+                    pre_revision,
+                    req,
                 )
                 .await?
             {
@@ -1022,12 +1034,13 @@ impl SourceStore {
                 let candidate_id = req.candidate_id.as_deref().ok_or_else(|| {
                     PgError::Protocol("candidate_id required for draft edit".into())
                 })?;
-                self.edit_planning_candidate(
+                self.edit_planning_candidate_bound(
                     tenant_id,
                     project_id,
                     bearer,
                     candidate_id,
                     req.changes.clone(),
+                    reservation,
                 )
                 .await?
             }
@@ -1601,20 +1614,11 @@ impl SourceStore {
         project_id: &str,
         bearer: &str,
         candidate_id: &str,
-        placeholder: &Value,
-        changes: &[DraftChange],
+        pre_revision: i32,
+        req: &PlanningDraftRequest,
     ) -> PgResult<Option<Value>> {
-        let Some(pre_revision) = placeholder
-            .get("pre_revision")
-            .and_then(Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-        else {
-            return Err(PgError::Protocol(
-                "reserved draft edit is missing pre_revision; refusing to apply it twice".into(),
-            ));
-        };
         let requested =
-            serde_json::to_value(changes).map_err(|e| PgError::Protocol(e.to_string()))?;
+            serde_json::to_value(&req.changes).map_err(|e| PgError::Protocol(e.to_string()))?;
         let mut client = self.connect().await?;
         crate::check_schema(&client).await?;
         let tx = client.transaction().await?;
@@ -1629,9 +1633,14 @@ impl SourceStore {
         bind_workstream_scope(&tx, tenant_id, project_id).await?;
         let row = tx
             .query_opt(
-                "SELECT draft_revision, candidate_digest, state, (changes_json = $4::jsonb)
-                 FROM awr_team.planning_candidates
-                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                "SELECT c.draft_revision, c.candidate_digest, c.state, (c.changes_json = $4::jsonb),
+                        c.self_approve_policy_json, c.requested_allow_self_approve_ordinary,
+                        h.edit_request_id, h.actor_id, h.client_id, h.editor_person_id
+                 FROM awr_team.planning_candidates c
+                 JOIN awr_team.planning_candidate_history h
+                   ON (h.tenant_id,h.project_id,h.candidate_id,h.draft_revision,h.candidate_digest) =
+                      (c.tenant_id,c.project_id,c.id,c.draft_revision,c.candidate_digest)
+                 WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3",
                 &[&tenant_id, &project_id, &candidate_id, &requested],
             )
             .await?
@@ -1640,14 +1649,24 @@ impl SourceStore {
         let digest: String = row.get(1);
         let state: String = row.get(2);
         let same_changes: bool = row.get(3);
+        let member = super::planning::planning_member(&tx, &auth).await?;
         tx.commit().await?;
-        if same_changes && revision > pre_revision {
+        // Equal changes can come from another writer. Only the exact reserved
+        // edit may recover this version and its policy.
+        if same_changes
+            && pre_revision.checked_add(1) == Some(revision)
+            && row.get::<_, Option<&str>>(6) == Some(req.request_id.as_str())
+            && row.get::<_, &str>(7) == auth.actor_id
+            && row.get::<_, &str>(8) == auth.client_id
+            && row.get::<_, Option<&str>>(9) == Some(member.as_str())
+        {
             return Ok(Some(json!({
                 "candidate_id": candidate_id,
                 "draft_revision": revision,
                 "candidate_digest": digest,
                 "state": state,
                 "prior_approval_cleared": state == "drafting",
+                "self_approve_policy": super::planning::stored_draft_policy(row.get(4), row.get(5))?,
                 "resumed": true
             })));
         }

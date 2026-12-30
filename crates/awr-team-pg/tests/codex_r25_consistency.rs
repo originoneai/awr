@@ -294,7 +294,7 @@ async fn migration_rolls_back_ddl_and_marker_then_preserves_earlier_records() {
     let db = &f.admin;
     let r = start(&f).await;
     let old = report(&f, &r, 0, false).await;
-    restore_v76_constraint(db).await;
+    common::restore_v76_receipt_fixture(db).await;
     let before = schema(db).await;
     assert_eq!(before["version"], 76);
     assert!(!text(&before["constraint"]).contains("caller_observation"));
@@ -314,7 +314,7 @@ async fn migration_rolls_back_ddl_and_marker_then_preserves_earlier_records() {
         .unwrap();
     migrate(db).await.unwrap();
     let after = schema(db).await;
-    assert_eq!(after["version"], 77);
+    assert_eq!(after["version"], EXPECTED_SCHEMA_VERSION);
     assert_eq!(after["receipts"], before["receipts"]);
     for kind in [
         "caller_observation",
@@ -331,7 +331,7 @@ async fn migration_rolls_back_ddl_and_marker_then_preserves_earlier_records() {
     operator(&f).await;
     reconcile(&f, &follow, "upgrade-recovery", true, true).await;
     println!(
-        "schema=76 rollback=unchanged retry=77 preserved={} repeated_migration=unchanged followup=linked",
+        "schema=76 rollback=unchanged retry={EXPECTED_SCHEMA_VERSION} preserved={} repeated_migration=unchanged followup=linked",
         before["receipts"].as_array().unwrap().len()
     );
 }
@@ -723,7 +723,7 @@ async fn historical_multiple_unlinked_reports_remain_distinct_after_upgrade() {
         &[&id],
     )
     .await;
-    restore_v76_constraint(&f.admin).await;
+    common::restore_v76_receipt_fixture(&f.admin).await;
     let earlier = schema(&f.admin).await;
     migrate(&f.admin).await.unwrap();
     assert_eq!(earlier["receipts"], schema(&f.admin).await["receipts"]);
@@ -1617,36 +1617,9 @@ async fn committed_outcome_should_identify_the_queried_request() {
     );
 }
 
-// Reverse both changes made by migration 77 on a populated fixture to exercise old row shapes.
-async fn restore_v76_constraint(db: &Client) {
-    db.batch_execute("BEGIN;
-        ALTER TABLE awr_team.execution_receipts DROP CONSTRAINT execution_receipts_receipt_kind_check;
-        ALTER TABLE awr_team.execution_receipts ADD CONSTRAINT execution_receipts_receipt_kind_check
-            CHECK(receipt_kind IN ('caller_asserted','trusted_executor','reconcile'));
-        UPDATE awr_team.schema_state SET version=76 WHERE component='awr_team';
-        COMMIT").await.unwrap();
-}
 #[tokio::test]
 async fn real_historical_ddl_76_to_77_is_transactional() {
-    let (_guard, db, _) = common::historical_team_schema(68).await;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    // The production migration sequence goes directly from 68 to 70.
-    for v in 70..=76 {
-        let file = std::fs::read_dir(dir.clone())
-            .unwrap()
-            .map(|p| p.unwrap().path())
-            .find(|p| {
-                p.file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .contains(&format!("0000{v}_"))
-            })
-            .unwrap();
-        db.batch_execute(&std::fs::read_to_string(file).unwrap())
-            .await
-            .unwrap();
-    }
+    let (_guard, db, _) = common::historical_team_schema(76).await;
     let original = schema(&db).await;
     assert_eq!(original["version"], 76);
     assert!(!text(&original["constraint"]).contains("caller_observation"));
@@ -1666,10 +1639,10 @@ async fn real_historical_ddl_76_to_77_is_transactional() {
         .unwrap();
     migrate(&db).await.unwrap();
     let current = schema(&db).await;
-    assert_eq!(current["version"], 77);
+    assert_eq!(current["version"], EXPECTED_SCHEMA_VERSION);
     assert!(text(&current["constraint"]).contains("caller_observation"));
     println!(
-        "historical DDL through 76 rollback preserved version and constraint, retry reached 77"
+        "historical DDL through 76 rollback preserved version and constraint, retry reached {EXPECTED_SCHEMA_VERSION}"
     );
 }
 

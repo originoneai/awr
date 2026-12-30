@@ -328,7 +328,24 @@ The optional nullable `self_approve_policy` object has exactly two required fiel
 }
 ```
 
-This policy can permit ordinary planning self-approval for a planner who already
-has approval authority. It cannot grant that authority or weaken independent
-delivery review. Candidate digest binding, explicit publication and guarded
-source writeback continue to apply.
+An ordinary planner can approve their own draft only if the same member has
+both editing and approval authority on the writing client. These permissions
+can come from separate active project grants. With both permissions, omitting
+the policy or sending null keeps the ordinary default. Set
+`allow_self_approve_ordinary` to `false` on creation to require another member.
+
+When the writer lacks approval authority, the service automatically requires
+another member, even if the request asks to allow self-approval. Switching to
+the same member's other Agent cannot satisfy this requirement. Editing can
+tighten the policy and never restores self-approval. An edit retains the
+candidate's delivery requirements. The original creation request remains
+the basis for retries.
+
+New draft receipts and previews show the effective `self_approve_policy`.
+Review the current revision and digest before approving. When independent
+approval is required, use a member other than the creator and the current
+revision's editor. Reassigning an Agent does not erase the member recorded
+at edit time. Drafts from before this check require another member for outstanding
+decisions. A pending self-approval must be replaced with an independent
+decision on a fresh revision or draft. Completed receipts remain unchanged.
+Delivery review remains a separate decision.

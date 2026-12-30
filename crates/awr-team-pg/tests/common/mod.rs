@@ -200,8 +200,9 @@ async fn rebuild_historical_team_schema(admin: &Client, version: i32) {
         }
         assert_eq!(
             number,
-            applied + 1,
-            "historical migrations must be contiguous"
+            // The registered Team migration sequence skips 69.
+            if applied == 68 { 70 } else { applied + 1 },
+            "unexpected gap in historical migrations"
         );
         admin
             .batch_execute(&std::fs::read_to_string(path).unwrap())
@@ -336,4 +337,25 @@ pub fn build_example_and_locate(example: &str) -> String {
         }
     }
     panic!("cargo did not report an executable for example {example}");
+}
+
+/// Restore the populated process-local fixture to the v76 shape, retaining
+/// execution receipts for upgrade and recovery checks.
+pub async fn restore_v76_receipt_fixture(admin: &Client) {
+    assert_eq!(
+        admin
+            .query_one("SELECT current_database()", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        gate_db_name().await,
+    );
+    admin.batch_execute("BEGIN;
+        ALTER TABLE awr_team.planning_candidates DROP COLUMN requested_allow_self_approve_ordinary;
+        ALTER TABLE awr_team.planning_candidate_history DROP COLUMN editor_person_id, DROP COLUMN edit_request_id;
+        ALTER TABLE awr_team.execution_receipts DROP CONSTRAINT execution_receipts_receipt_kind_check;
+        ALTER TABLE awr_team.execution_receipts ADD CONSTRAINT execution_receipts_receipt_kind_check
+            CHECK(receipt_kind IN ('caller_asserted','trusted_executor','reconcile'));
+        UPDATE awr_team.schema_state SET version=76 WHERE component='awr_team';
+        COMMIT").await.unwrap();
 }

@@ -1670,9 +1670,7 @@ async fn v76_dual_roots_are_preserved_and_never_merged_for_activation() {
         &[&b.id()],
     )
     .await;
-    f.admin.batch_execute("BEGIN; ALTER TABLE awr_team.execution_receipts DROP CONSTRAINT execution_receipts_receipt_kind_check;
- ALTER TABLE awr_team.execution_receipts ADD CONSTRAINT execution_receipts_receipt_kind_check CHECK(receipt_kind IN ('reconcile','trusted_executor','caller_asserted'));
- UPDATE awr_team.schema_state SET version=76 WHERE component='awr_team';COMMIT").await.unwrap();
+    common::restore_v76_receipt_fixture(&f.admin).await;
     let receipts = "SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM awr_team.execution_receipts r WHERE execution_id=$1";
     let old = scalar(&f.admin, receipts, &[&b.run]).await;
     assert_eq!(old.as_array().unwrap().len(), 2);
@@ -1686,7 +1684,7 @@ async fn v76_dual_roots_are_preserved_and_never_merged_for_activation() {
             &[]
         )
         .await,
-        77
+        EXPECTED_SCHEMA_VERSION
     );
     let res = attest(f, &b, true).await.unwrap();
     assert_eq!(res["controlled_recovery_cleared"], false);
