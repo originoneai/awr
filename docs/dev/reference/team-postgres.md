@@ -134,10 +134,16 @@ current contract already selects that policy.
 Import is freeze → export → dry-run → load → activate. The same
 `import_key` and manifest hash replay the original job and do not create
 duplicate work. Divergent local sources are rejected instead of last-write
-wins. Historical self-reports stay `caller_asserted`. Restore mints a new
-coordinator epoch, revokes restored credentials, fails pending outbox rows
-instead of replaying them, and refuses a SQLite file rollback after the
-team project has accepted new revisions.
+wins. Historical self-reports stay `caller_asserted`. AWR refuses a SQLite
+file rollback after the team project has accepted new revisions.
+
+For projects with workstreams enabled, the schema owner uses the
+[guarded restore commands](team-deploy-pack.md#backup--restore--disaster-recovery).
+In `verified_fencing` mode, `backup-restore-apply` reports `credentials_revoked`
+as `false`. Review restored grants and
+[revoke or rotate stale credentials](team-operator-access.md#change-rotate-or-revoke-access)
+before reconnecting clients. Legacy `ImportStore::restore` rejects projects
+with workstreams enabled.
 
 
 ## Import, freeze and restore integrity (schema 9)
@@ -185,21 +191,24 @@ manifests can be staged but cannot activate. Already-staged incomplete imports
 remain unavailable pending administrative repair/recovery; this API does not
 silently drop missing material or overwrite an existing evidence identity.
 
-Backup registration records a verified logical inventory, not a physical database
-backup. Physical snapshot/restore remains the operator's responsibility. The
+`ImportStore` registers a verified logical inventory for each backup.
+Physical snapshot/restore remains the operator's responsibility. The
 inventory binds the schema, active source, all source content/projections and all
 artifact bytes. Requested source/artifact digests must exist. Restore rechecks
 that inventory; a caller's `artifacts_present=true` is insufficient. Legacy backups
 without an inventory cannot pass verification. A failed integrity check for an
-existing backup records a blocked run, leaves the project degraded and revokes old
-authorization. Repair the physical materials before retrying restore.
+existing backup records a blocked run and leaves the project degraded. Repair the
+physical materials before retrying restore.
 
-Successful restore changes the coordinator epoch, revokes active claims, interrupts
-sessions, advances work fences, marks unfinished executions unknown and reservations
-unknown, fails pending/sending dispatches, and leaves work recovery-blocked. New
-execution admission checks both the recorded epoch and recovery flag. Credentials
-are tenant-scoped in V1, so restoration conservatively revokes tenant credentials;
-operators must account for other projects using those credentials.
+Every committed `ImportStore::restore` run, including a blocked run, revokes
+all credentials in the tenant. Coordinate replacement credentials with
+administrators of other affected projects.
+
+On commit, both restore paths change the coordinator epoch, revoke active
+claims, interrupt active sessions and advance work fences. They mark unfinished
+executions and resource reservations `unknown`, fail pending and sending
+dispatches, and leave work recovery-blocked. New execution admission checks
+both the recorded epoch and recovery flag.
 
 **Lock order (WS-023):** writers that need multiple row locks follow a fixed order so opposite presentation orders cannot deadlock: project barrier (`workstream_modes` admission, then `projects`) → auth/mainline → graph coordination → sorted tasks (`work_runtime` by work id) → sorted resources (`resource_reservations` by kind/key/worktree) → receipts/events. Claim rows are task-scoped: lock the owning work runtime before the claim. Freeze, import and restore keep the project barrier for the whole transition; narrowing ordinary writers to a shared project lock must not reorder import/restore lifecycle events or let an old epoch regain authority. Long work runs outside these locks. Helpers live in `awr_team_pg::lock_order`. On the personal SQLite store, acquire the cross-process source lock before `BEGIN IMMEDIATE` writer transactions.
 
