@@ -555,6 +555,102 @@ async fn portfolio_matches_per_project_reads() {
     assert_eq!(three_item["latest_update"], Value::Null);
 }
 
+#[tokio::test]
+async fn portfolio_counts_only_reports_from_the_current_delivery_attempt() {
+    let (_guard, admin, _db, store) = fixture::setup_with_assigned_tasks().await;
+    let other = clone_project(&admin, 1).await;
+    enable_writes(&admin).await;
+    admin
+        .execute(
+            "UPDATE awr_team.project_memberships SET business_roles=$3
+             WHERE tenant_id=$1 AND project_id=$2 AND actor_id='agent'",
+            &[
+                &TENANT,
+                &PROJECT,
+                &json!(["supervisor", "deliverer", "developer"]),
+            ],
+        )
+        .await
+        .unwrap();
+    // Keep a third, unrelated delivery in the same project.
+    seed_progress(&admin, PROJECT, "c", 1, &["delivered"]).await;
+    let mut boundary = Value::Null;
+    for (work, phase) in [
+        ("aa-assigned", "delivered"),
+        ("ab-assigned", "waiting_dependency"),
+    ] {
+        for project in [PROJECT, other.as_str()] {
+            seed_progress(&admin, project, work, 1, &[phase]).await;
+        }
+        let receipt = format!("accepted-{work}");
+        admin.execute(
+            "INSERT INTO awr_team.completion_receipts(tenant_id,project_id,id,work_id,scope_id,
+                contract_hash,result_digest,dependency_binding_hash,evidence_bundle_hash,
+                policy,approved_by_json,independence_kind,author_actor_id,final_submitter_actor_id)
+             SELECT tenant_id,project_id,$3,work_id,scope_id,contract_hash,'result','deps','evidence',
+                'review','{}','team_independent','agent','agent' FROM awr_team.work_contracts
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$4 AND scope_id='main'",
+            &[&TENANT, &PROJECT, &receipt, &work],
+        ).await.unwrap();
+        seed_runtime(&admin, PROJECT, work, "completed", Some(&receipt)).await;
+        let p = prepare(&store, A, work).await;
+        let reopen = command(
+            &p,
+            &format!("correct-{work}"),
+            "delivery.reopen",
+            json!({
+                "session_id":format!("session-{PROJECT}-{work}"), "expected_session_version":"1",
+                "expected_work_version":p["data"]["runtime"]["work_version"],
+                "expected_completion_id":receipt, "reason":"Include the missing units in the report."
+            }),
+        );
+        let result = Box::pin(store.commands().execute(TENANT, PROJECT, A, reopen))
+            .await
+            .unwrap();
+        boundary = result["receipt"]["committed_project_revision"].clone();
+    }
+    let projects = all_projects(&admin).await;
+    let overview = || store.portfolio_overview(TENANT, A, &projects, portfolio(None, None));
+    let result = overview().await.unwrap();
+    let current = by_project_id(&result, PROJECT);
+    assert_eq!(current["works"]["in_progress"], 2);
+    assert_eq!(current["works"]["delivered_unverified"], 1);
+    assert_eq!(current["waits"]["dependency"], 0);
+    assert_eq!(current["waits"]["oldest_open_unix_ms"], Value::Null);
+    let unchanged = by_project_id(&result, &other);
+    assert_eq!(unchanged["works"]["delivered_unverified"], 1);
+    assert_eq!(unchanged["waits"]["dependency"], 1);
+    assert!(unchanged["waits"]["oldest_open_unix_ms"].is_i64());
+
+    // The first fresh checkpoint sees the reopen revision itself.
+    let p = prepare(&store, A, "ab-assigned").await;
+    assert_eq!(p["project_revision"], boundary);
+    let report = command(
+        &p,
+        "report-new-wait",
+        "session.checkpoint",
+        json!({
+            "session_id":format!("session-{PROJECT}-ab-assigned"), "expected_session_version":"1",
+            "context_hash":p["data"]["context_hash"], "next_action":"Check for updated figures.",
+            "open_loops":[], "progress":{"phase":"waiting_dependency","summary":"Awaiting revised figures."}
+        }),
+    );
+    Box::pin(store.commands().execute(TENANT, PROJECT, A, report))
+        .await
+        .unwrap();
+    let mut observe = query("work.observe");
+    observe.work_id = Some("ab-assigned".into());
+    let fresh = read_project(&store, PROJECT, observe).await;
+    let progress = &fresh["data"]["progress"];
+    assert_eq!(progress["recorded_project_revision"], boundary);
+    let current = by_project_id(&overview().await.unwrap(), PROJECT);
+    assert_eq!(current["waits"]["dependency"], 1);
+    assert_eq!(
+        current["waits"]["oldest_open_unix_ms"],
+        progress["reported_at_unix_ms"].as_i64().unwrap()
+    );
+}
+
 /// A project whose admission data diverges degrades to not_read while the
 /// others stay complete (acceptance: one project never suppresses the rest).
 #[tokio::test]

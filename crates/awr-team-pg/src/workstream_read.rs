@@ -2801,16 +2801,19 @@ fn read_scoped_op<'a>(
                 let current_contract: String = tx.query_one("SELECT contract_hash FROM awr_team.work_contracts
                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
                 &[&tenant,&project,&auth.snapshot,&work]).await?.get(0);
-                let rows=tx.query("SELECT s.id,s.state,s.session_version,c.id,c.context_hash,c.contract_hash,c.next_action,c.open_loops_json
+                let boundary = crate::workstream_command::reopen::LAST_REOPEN_SQL;
+                let rows=tx.query(&format!("SELECT s.id,s.state,s.session_version,c.id,c.context_hash,c.contract_hash,c.next_action,c.open_loops_json,
+                  COALESCE(c.observed_revision<({boundary}),false)
                 FROM awr_team.sessions s JOIN awr_team.workstream_snapshot_ownership o
-                  ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id AND o.work_id=s.work_id AND o.snapshot_id=$3
+                  ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id AND o.work_id=s.work_id AND o.snapshot_id=$5
                   AND o.workstream_id=s.workstream_id AND o.ownership_version=s.ownership_version AND o.scope_id=s.scope_id
                 LEFT JOIN awr_team.checkpoints c ON c.tenant_id=s.tenant_id AND c.project_id=s.project_id
                   AND c.session_id=s.id AND c.id=s.latest_checkpoint_id
-                WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.workstream_id=$4 AND s.work_id=$5
-                  AND ($6::text IS NULL OR s.id=$6) ORDER BY c.created_at DESC NULLS LAST,s.id DESC LIMIT 2",
-                &[&tenant,&project,&auth.snapshot,&stream,&work,&session]).await?;
+                WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.workstream_id=$4 AND s.work_id=$3
+                  AND ($6::text IS NULL OR s.id=$6) ORDER BY c.created_at DESC NULLS LAST,s.id DESC LIMIT 2"),
+                &[&tenant,&project,&work,&stream,&auth.snapshot,&session]).await?;
                 let items:Vec<_>=rows.iter().map(|r|json!({"session_id":r.get::<_,String>(0),"state":r.get::<_,String>(1),"session_version":r.get::<_,i64>(2).to_string(),
+                "checkpoint_predates_reopen":r.get::<_,bool>(8),
                 "checkpoint_id":r.get::<_,Option<String>>(3),"context_hash":r.get::<_,Option<String>>(4),"contract_hash":r.get::<_,Option<String>>(5),
                 "contract_matches_current":r.get::<_,Option<String>>(5).map(|hash| hash==current_contract),
                 "next_action":r.get::<_,Option<String>>(6),"open_loops":r.get::<_,Option<Value>>(7)})).collect();

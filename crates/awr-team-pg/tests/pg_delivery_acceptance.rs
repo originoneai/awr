@@ -624,6 +624,12 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
     q.session_id = Some("session-a".into());
     let previous = reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
     assert_complete(&previous);
+    let old_wait = json!({
+        "waiting_on":{"kind":"external_party","name":"Receiving team"},
+        "what":"Receipt of the original package",
+        "since_unix_ms":1_748_736_000_000_i64,
+        "release_condition":"The receiving team acknowledges the package.",
+    });
     let checkpoint = command(
         &previous,
         "record-package-delivery",
@@ -634,6 +640,9 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
             "context_hash":previous["data"]["context_hash"],
             "next_action":"Check for requested changes to the delivered package.",
             "open_loops":[],
+            "progress":{"phase":"waiting_user","summary":"Waiting for confirmation of receipt.",
+                "artifacts":[{"label":"Original package","reference":"src/api/result.json"}],
+                "blockers":["Receipt not yet confirmed."],"waits":[old_wait]},
             "client_info":{"product":"Package builder"},
         }),
     );
@@ -641,6 +650,20 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
         .await
         .unwrap();
     let developer = &saved["receipt"]["data"];
+    let mut current_view = query("work.observe");
+    current_view.work_id = Some("a".into());
+    let recorded = reads
+        .query(TENANT, PROJECT, A, current_view.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded["data"]["progress"]["checkpoint_id"],
+        developer["checkpoint_id"]
+    );
+    assert_eq!(
+        recorded["data"]["structured_waits"]["items"],
+        json!([old_wait])
+    );
 
     // This issuer can finalize deliveries, but initially lacks the supervisor duty.
     let prepared = prepare(reads, SUPERVISOR, "a").await;
@@ -692,11 +715,77 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
         Err(PgError::EvidenceInvalid)
     ));
 
-    // The prior execution remains in the session history without blocking a fresh claim.
+    // The old report is no longer the current next step, even on an unchanged contract.
+    let reopened_view = reads
+        .query(TENANT, PROJECT, A, current_view.clone())
+        .await
+        .unwrap();
+    let visible = &reopened_view["data"];
+    assert_eq!(visible["progress"], Value::Null);
+    assert_eq!(visible["checkpoint"], Value::Null);
+    assert_eq!(visible["structured_waits"]["status"], "not_provided");
+    assert_eq!(visible["structured_waits"]["items"], Value::Null);
+    assert_ne!(visible["execution_health"]["state"], "waiting");
+    assert_eq!(
+        visible["execution_health"]["wait_since_unix_ms"],
+        Value::Null
+    );
+    let page = reads
+        .query(TENANT, PROJECT, A, query("work.list"))
+        .await
+        .unwrap();
+    let item = page["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["work_id"] == "a")
+        .unwrap();
+    for field in ["phase", "next_action", "report", "blocker", "external_wait"] {
+        assert_eq!(item["summary"][field]["value"], Value::Null, "{field}");
+    }
+    assert_ne!(item["execution_health"]["state"], "waiting");
+
+    // Historical actions remain inspectable without guiding a new execution.
+    let mut history = query("session.inspect");
+    history.session_id = Some("session-a".into());
+    let history = reads.query(TENANT, PROJECT, A, history).await.unwrap();
+    let old = &history["data"]["items"][0];
+    assert_eq!(old["checkpoint_id"], developer["checkpoint_id"]);
+    assert_eq!(old["checkpoint_predates_reopen"], true);
+    assert_eq!(
+        old["next_action"],
+        recorded["data"]["checkpoint"]["next_action"]
+    );
+    let stored: Value =
+        f.f.admin
+            .query_one(
+                "SELECT progress_json FROM awr_team.checkpoints
+         WHERE tenant_id=$1 AND project_id=$2 AND session_id='session-a' AND id=$3",
+                &[
+                    &TENANT,
+                    &PROJECT,
+                    &developer["checkpoint_id"].as_str().unwrap(),
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+    assert_eq!(stored["waits"], json!([old_wait]));
+    assert_eq!(
+        stored["artifacts"],
+        recorded["data"]["progress"]["artifacts"]
+    );
+
+    // Explicit work reads for the same session must also exclude the old report.
     let mut observe = q.clone();
     observe.op = "work.observe".into();
     let observed = reads.query(TENANT, PROJECT, A, observe).await.unwrap();
     let data = &observed["data"];
+    assert_eq!(data["checkpoint"], Value::Null);
+    assert_eq!(data["progress"], Value::Null);
+    assert_eq!(data["structured_waits"]["status"], "not_provided");
+    assert_eq!(data["structured_waits"]["items"], Value::Null);
+    assert_ne!(data["execution_health"]["state"], "waiting");
     assert_eq!(data["execution"]["execution_id"], completed["execution_id"]);
     assert_eq!(data["session_execution"], Value::Null);
     assert_eq!(
@@ -728,7 +817,7 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
     let claim = &acquired["receipt"]["data"];
     assert_ne!(claim["claim_id"], f.f.selection.claim_id);
     assert_ne!(claim["fence"], f.f.selection.fence);
-    let next = reads.query(TENANT, PROJECT, A, q).await.unwrap();
+    let next = reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
     assert_complete(&next);
     let action = &next["data"]["guidance"]["action"];
     assert_eq!(action["op"], "execution.prepare");
@@ -751,6 +840,42 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
     assert_eq!(execution["state"], "prepared");
     assert_eq!(execution["session_id"], developer["session_id"]);
     assert_ne!(execution["execution_id"], completed["execution_id"]);
+
+    // A report in this same session after reacquiring the work can raise a new wait.
+    let updated = reads.query(TENANT, PROJECT, A, q).await.unwrap();
+    assert_complete(&updated);
+    let fresh_wait = json!({
+        "waiting_on":{"kind":"external_party","name":"Standards office"},
+        "what":"Units for the revised report",
+        "since_unix_ms":visible["observed_at_unix_ms"],
+        "release_condition":"The standards office confirms the reporting unit.",
+    });
+    let revision = command(
+        &updated,
+        "report-correction",
+        "session.checkpoint",
+        json!({
+            "session_id":developer["session_id"],
+            "expected_session_version":developer["session_version"],
+            "context_hash":updated["data"]["context_hash"],
+            "next_action":"Apply the confirmed unit to the package report.",
+            "open_loops":[],
+            "progress":{"phase":"waiting_user","summary":"Checking the unit for the correction.",
+                "waits":[fresh_wait]},
+        }),
+    );
+    let report = Box::pin(commands.execute(TENANT, PROJECT, A, revision))
+        .await
+        .unwrap();
+    let latest = reads.query(TENANT, PROJECT, A, current_view).await.unwrap();
+    let active = &latest["data"];
+    assert_eq!(
+        active["progress"]["checkpoint_id"],
+        report["receipt"]["data"]["checkpoint_id"]
+    );
+    assert_eq!(active["structured_waits"]["items"], json!([fresh_wait]));
+    assert_eq!(active["execution_health"]["reason"], "structured_wait");
+    assert_eq!(active["guidance"]["code"], "blocked");
 }
 
 /// A work that was integrated, completed and written back stays current when a later source
