@@ -139,16 +139,7 @@ fn run_team_finish(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            matched_binding
-                .and_then(|b| b.next_action.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
         .map(str::to_owned);
-    let open_loops = matched_binding
-        .filter(|b| b.open_loops_explicit || !b.open_loops.is_empty())
-        .map(|b| b.open_loops.clone());
     let artifacts: Vec<(&str, &str)> = head_sha
         .as_deref()
         .map(|sha| vec![("git_commit", sha)])
@@ -157,11 +148,12 @@ fn run_team_finish(
         request_id: &req_id,
         work_id: work_ref,
         session_id: target_session,
+        local: matched_binding.cloned(),
         next_action,
-        open_loops,
+        open_loops: None,
         phase: args.phase.as_deref(),
         host_client: matched_binding.map(|b| b.client.as_str()),
-        summary: &digest_summary,
+        summary: Some(&digest_summary),
         artifacts: &artifacts,
     };
     if args.dry_run {
@@ -219,7 +211,7 @@ fn run_team_finish(
     let (updated_binding, local_status, local_notice) = if let (Some(store), Some(binding)) =
         (&store, matched_binding)
     {
-        let updated = store.mark_binding_finished(binding, &published_ref).map_err(|_| {
+        let updated = store.record_binding_progress_receipt(binding, &published_ref, true, checkpoint.local.as_ref().unwrap_or(binding)).map_err(|_| {
             CliFailure::client(
                 "LocalBindingUpdateFailed",
                 "Progress was published. Check the local conversation binding before continuing.",

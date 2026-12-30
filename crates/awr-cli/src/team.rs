@@ -675,17 +675,7 @@ pub(crate) fn submit_binding_checkpoint(
     let _ = store.set_meta("workstation_id", &ws_id);
     let _ = store.set_meta(&format!("session_workstation:{}", input.session_id), &ws_id);
     let _ = store.set_meta(&format!("work_workstation:{}", input.work_id), &ws_id);
-    let outbox = client::OutboxContext {
-        store: &store,
-        project_key: &binding.project_key,
-        actor_id: binding.actor_id.as_deref(),
-        client_id: binding.client_id.as_deref(),
-        work_id: input.work_id,
-        workstream_id: binding.workstream_id.as_deref(),
-        session_id: Some(input.session_id),
-        semantic_summary: input.summary,
-    };
-    workflow::submit_team_checkpoint(&client, input, Some(&outbox), before_submit)
+    workflow::submit_team_checkpoint(&client, input, &store, binding, before_submit)
 }
 
 fn resolve_team_client(
@@ -895,21 +885,16 @@ fn run_publish_checkpoint(
     let req_id = request_id
         .map(str::to_owned)
         .unwrap_or_else(|| format!("companion-ckpt-{}", Id::new()));
-    let summary = local
-        .digest
-        .clone()
-        .or_else(|| local.next_action.clone())
-        .unwrap_or_else(|| format!("Local companion checkpoint for {}", local.work_ref));
     let mut input = workflow::TeamCheckpointInput {
+        local: Some(local.clone()),
         request_id: &req_id,
         work_id: &local.work_ref,
         session_id: target_session,
-        next_action: local.next_action.clone().filter(|s| !s.trim().is_empty()),
-        open_loops: (local.open_loops_explicit || !local.open_loops.is_empty())
-            .then(|| local.open_loops.clone()),
+        next_action: None,
+        open_loops: None,
         phase: None,
         host_client: Some(client_name),
-        summary: &summary,
+        summary: None,
         artifacts: &[],
     };
     if dry_run {
@@ -940,7 +925,7 @@ fn run_publish_checkpoint(
         }
         Ok(())
     })?;
-    let updated = store.mark_binding_published(&snapshot, &req_id).map_err(|_| {
+    let updated = store.record_binding_progress_receipt(&snapshot, &req_id, false, input.local.as_ref().unwrap_or(&snapshot)).map_err(|_| {
         crate::cli_failure::CliFailure::client("LocalBindingUpdateFailed",
             "Progress was published. Check the local conversation binding before continuing.",
             json!({"published":true, "request_id":req_id, "work":local.work_ref, "session_id":target_session}),

@@ -308,6 +308,16 @@ impl TeamClient {
                     return Ok(response);
                 }
                 Err(failure) => {
+                    if entry.op == "session.checkpoint"
+                        && let CliFailure::TeamRemote {
+                            status: Some(status),
+                            ..
+                        } = &failure
+                    {
+                        // Fail closed if this cannot be saved. Revocation handling
+                        // must still run even if the local store is unavailable.
+                        let _ = store.note_checkpoint_rejection(req_id, *status);
+                    }
                     if is_revocation_or_auth_ended(&failure) {
                         return Err(handle_revocation_purge(store, req_id, work_id, failure)?);
                     }

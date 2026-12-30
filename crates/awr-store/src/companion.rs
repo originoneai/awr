@@ -229,6 +229,13 @@ pub struct TeamLeaveCompanionReport {
     pub preserved_notes_count: usize,
 }
 
+// The low bits track fields edited since publication. Advancing the upper bits
+// distinguishes repeated edits with identical values and millisecond timestamps.
+const EDIT_ACTION: i64 = 1;
+const EDIT_DIGEST: i64 = 2;
+const EDIT_LOOPS: i64 = 4;
+const EDIT_STEP: i64 = 8;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionClientBinding {
     pub client: String,
@@ -252,6 +259,28 @@ pub struct CompanionClientBinding {
     pub workstation_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip)]
+    progress_edits: i64,
+    #[serde(skip)]
+    edited_after_request: Option<String>,
+}
+
+impl CompanionClientBinding {
+    pub fn edited_after(&self, request: &str) -> bool {
+        self.edited_after_request.as_deref() == Some(request)
+    }
+
+    pub fn action_edited(&self) -> bool {
+        self.progress_edits & EDIT_ACTION != 0
+    }
+
+    pub fn digest_edited(&self) -> bool {
+        self.progress_edits & EDIT_DIGEST != 0
+    }
+
+    pub fn loops_edited(&self) -> bool {
+        self.progress_edits & EDIT_LOOPS != 0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +377,8 @@ impl LocalCompanionStore {
                  digest TEXT,
                  open_loops_json TEXT NOT NULL DEFAULT '[]',
                  open_loops_explicit INTEGER NOT NULL DEFAULT 0,
+                 progress_edits INTEGER NOT NULL DEFAULT 0,
+                 edited_after_request TEXT,
                  last_published_at INTEGER,
                  last_published_ref TEXT,
                  created_at INTEGER NOT NULL,
@@ -419,6 +450,7 @@ impl LocalCompanionStore {
                  expected_versions_json TEXT NOT NULL DEFAULT '{}',
                  state TEXT NOT NULL CHECK (state IN ('pending','in_flight','committed','conflict','revoked','expired','manual_check')),
                  attempts INTEGER NOT NULL DEFAULT 0,
+                 rejected_status INTEGER,
                  next_retry_at INTEGER,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL,
@@ -449,6 +481,13 @@ impl LocalCompanionStore {
         )
         .map_err(|e| Error::Storage(format!("initializing local companion schema: {e}")))?;
         ensure_team_binding_columns(&conn)?;
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('companion_team_outbox') WHERE name='rejected_status')",
+            [], |row| row.get::<_,bool>(0),
+        ).map_err(binding_error)? {
+            conn.execute("ALTER TABLE companion_team_outbox ADD COLUMN rejected_status INTEGER", [])
+                .map_err(binding_error)?;
+        }
         Ok(Self {
             conn,
             team_scope: None,
@@ -620,6 +659,8 @@ impl LocalCompanionStore {
                      digest = CASE WHEN ?4 THEN NULL ELSE digest END,
                      open_loops_json = CASE WHEN ?4 THEN '[]' ELSE open_loops_json END,
                      open_loops_explicit = CASE WHEN ?4 THEN 0 ELSE open_loops_explicit END,
+                     progress_edits = CASE WHEN ?4 THEN 0 ELSE progress_edits END,
+                     edited_after_request = CASE WHEN ?4 THEN NULL ELSE edited_after_request END,
                      last_published_at = CASE WHEN ?4 THEN NULL ELSE last_published_at END,
                      last_published_ref = CASE WHEN ?4 THEN NULL ELSE last_published_ref END
                  WHERE profile = ?5 AND client = ?6 AND external_session = ?7",
@@ -647,7 +688,7 @@ impl LocalCompanionStore {
     ) -> Result<Option<CompanionClientBinding>> {
         self.conn
             .query_row(
-                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id
+                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id, progress_edits, edited_after_request
                  FROM companion_team_bindings WHERE client = ?1 AND external_session = ?2 AND profile = ?3",
                 params![client, external_session, self.profile()],
                 Self::row_to_binding,
@@ -674,7 +715,7 @@ impl LocalCompanionStore {
                  WHERE client = ?5 AND external_session = ?6 AND profile = ?7 AND status = 'active'
                  RETURNING client, external_session, work_ref, remote_session_id, model, status,
                            next_action, digest, open_loops_json, last_published_at, last_published_ref,
-                           created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id",
+                           created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id, progress_edits, edited_after_request",
                 params![
                     claim_id,
                     claim_expires_at,
@@ -754,16 +795,46 @@ impl LocalCompanionStore {
         } else {
             Some(serde_json::to_string(open_loops)?)
         };
-        self.conn
+        // The last successful binding CAS may lag a publication (concurrent
+        // edits or a lost response). Anchor each edit to the local send order.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(binding_error)?;
+        let binding = self.get_binding(client, external_session)?.ok_or_else(|| {
+            Error::NotFound("active local conversation; run `awr client bind` first".into())
+        })?;
+        // A refused update never consumed the user's edits. A new edit may
+        // also have been made while that refusal was on its way back.
+        let mut same_draft = false;
+        let mut prior = None;
+        for (id, rejected) in self.checkpoint_sends(&binding)? {
+            same_draft |= binding.edited_after(&id);
+            if !rejected {
+                prior = Some(id);
+                break;
+            }
+        }
+        let mut edits = binding.progress_edits + EDIT_STEP;
+        if !same_draft && binding.edited_after_request != prior {
+            edits &= !(EDIT_ACTION | EDIT_DIGEST | EDIT_LOOPS);
+        }
+        edits |= EDIT_ACTION;
+        if digest.is_some() {
+            edits |= EDIT_DIGEST;
+        }
+        if loops.is_some() {
+            edits |= EDIT_LOOPS;
+        }
+        let updated = tx
             .query_row(
                 "UPDATE companion_team_bindings
                  SET next_action = ?1, digest = COALESCE(?2, digest),
                      open_loops_json = COALESCE(?3, open_loops_json),
-                     open_loops_explicit = open_loops_explicit OR ?3 IS NOT NULL, updated_at = ?4
+                     open_loops_explicit = open_loops_explicit OR ?3 IS NOT NULL, updated_at = ?4,
+                     progress_edits = ?8, edited_after_request = ?9
                  WHERE client = ?5 AND external_session = ?6 AND profile = ?7 AND status = 'active'
                  RETURNING client, external_session, work_ref, remote_session_id, model, status,
                            next_action, digest, open_loops_json, last_published_at, last_published_ref,
-                           created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id",
+                           created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id, progress_edits, edited_after_request",
                 params![
                     next_action,
                     digest,
@@ -771,7 +842,9 @@ impl LocalCompanionStore {
                     now_millis()?,
                     client,
                     external_session,
-                    self.profile()
+                    self.profile(),
+                    edits,
+                    prior,
                 ],
                 Self::row_to_binding,
             )
@@ -779,7 +852,65 @@ impl LocalCompanionStore {
             .map_err(binding_error)?
             .ok_or_else(|| {
                 Error::NotFound("active local conversation; run `awr client bind` first".into())
-            })
+            })?;
+        tx.commit().map_err(binding_error)?;
+        Ok(updated)
+    }
+
+    /// Only the direct response to a first send proves rejection. A later
+    /// access purge can also stop other requests whose outcome is unknown.
+    pub fn note_checkpoint_rejection(&self, request: &str, status: u16) -> Result<()> {
+        if matches!(status, 400 | 401 | 403 | 404 | 409 | 412 | 422) {
+            self.conn
+                .execute(
+                    "UPDATE companion_team_outbox SET rejected_status=?1
+                 WHERE profile=?2 AND request_id=?3 AND op='session.checkpoint'
+                   AND state='in_flight' AND attempts=1",
+                    params![status, self.profile(), request],
+                )
+                .map_err(binding_error)?;
+        }
+        Ok(())
+    }
+
+    /// Return sends, newest first, back to the last publication recorded on
+    /// this binding. Concurrent edits can prevent several receipts in a row
+    /// from updating it. Reconciliation never changes insertion order.
+    pub fn checkpoint_sends(
+        &self,
+        binding: &CompanionClientBinding,
+    ) -> Result<Vec<(String, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT request_id, state IN ('conflict','revoked')
+                  AND rejected_status IS NOT NULL AND attempts=1
+             FROM companion_team_outbox
+             WHERE profile=?1 AND work_id=?2 AND session_id=?3 AND op='session.checkpoint'
+             ORDER BY rowid DESC",
+            )
+            .map_err(binding_error)?;
+        let rows = stmt
+            .query_map(
+                params![self.profile(), binding.work_ref, binding.remote_session_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .map_err(binding_error)?;
+        let mut sends = Vec::new();
+        for row in rows {
+            let (id, rejected) = row.map_err(binding_error)?;
+            let last = binding.last_published_ref.as_ref() == Some(&id);
+            sends.push((id, rejected));
+            if last {
+                return Ok(sends);
+            }
+        }
+        if let Some(id) = &binding.last_published_ref {
+            // The local outbox may have been purged. Keep this reference so
+            // the caller cannot silently inherit unverified fields.
+            sends.push((id.clone(), false));
+        }
+        Ok(sends)
     }
 
     pub fn mark_binding_published(
@@ -787,7 +918,7 @@ impl LocalCompanionStore {
         binding: &CompanionClientBinding,
         published_ref: &str,
     ) -> Result<Option<CompanionClientBinding>> {
-        self.record_binding_receipt(binding, published_ref, false)
+        self.record_binding_progress_receipt(binding, published_ref, false, binding)
     }
 
     pub fn mark_binding_finished(
@@ -795,30 +926,36 @@ impl LocalCompanionStore {
         binding: &CompanionClientBinding,
         published_ref: &str,
     ) -> Result<Option<CompanionClientBinding>> {
-        self.record_binding_receipt(binding, published_ref, true)
+        self.record_binding_progress_receipt(binding, published_ref, true, binding)
     }
 
-    /// A checkpoint receipt applies only to the conversation snapshot that was published.
-    /// Return None if a concurrent bind, progress update or finish replaced that snapshot.
-    fn record_binding_receipt(
+    /// Record the receipt and the published progress against the original binding snapshot.
+    /// Only the action, digest and open items come from `progress`. Return None if another
+    /// bind, progress update or finish replaced the snapshot during publication.
+    pub fn record_binding_progress_receipt(
         &self,
         binding: &CompanionClientBinding,
         published_ref: &str,
         end_conversation: bool,
+        progress: &CompanionClientBinding,
     ) -> Result<Option<CompanionClientBinding>> {
         let now = now_millis()?;
         // Check the progress itself as well: two updates can share a millisecond.
         self.conn
             .query_row(
                 "UPDATE companion_team_bindings
-                 SET status = CASE WHEN ?14 THEN 'ended' ELSE 'active' END, last_published_at = ?1, last_published_ref = ?2, updated_at = ?1
+                 SET status = CASE WHEN ?14 THEN 'ended' ELSE 'active' END,
+                     last_published_at = ?1, last_published_ref = ?2, updated_at = ?1,
+                     next_action = ?15, digest = ?16, open_loops_json = ?17, open_loops_explicit = ?18,
+                     progress_edits = 0, edited_after_request = NULL
                  WHERE client = ?3 AND external_session = ?4 AND status = 'active'
                    AND work_ref = ?5 AND remote_session_id = ?6 AND updated_at = ?7
                    AND next_action IS ?8 AND digest IS ?9 AND open_loops_json = ?10
                    AND last_published_ref IS ?11 AND open_loops_explicit = ?12 AND profile = ?13
+                   AND progress_edits = ?19 AND edited_after_request IS ?20
                  RETURNING client, external_session, work_ref, remote_session_id, model, status,
                            next_action, digest, open_loops_json, last_published_at, last_published_ref,
-                           created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id",
+                           created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id, progress_edits, edited_after_request",
                 params![
                     now,
                     published_ref,
@@ -834,6 +971,12 @@ impl LocalCompanionStore {
                     binding.open_loops_explicit,
                     self.profile(),
                     end_conversation,
+                    progress.next_action,
+                    progress.digest,
+                    serde_json::to_string(&progress.open_loops)?,
+                    progress.open_loops_explicit,
+                    binding.progress_edits,
+                    binding.edited_after_request,
                 ],
                 Self::row_to_binding,
             )
@@ -845,7 +988,7 @@ impl LocalCompanionStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id
+                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at, open_loops_explicit, claim_id, claim_expires_at, workstation_id, progress_edits, edited_after_request
                  FROM companion_team_bindings
                  WHERE status = 'active' AND profile = ?1
                  ORDER BY updated_at DESC",
@@ -1181,7 +1324,7 @@ impl LocalCompanionStore {
             .conn
             .execute(
                 "UPDATE companion_team_outbox
-                 SET state = 'in_flight', attempts = attempts + 1, updated_at = ?1
+                 SET state = 'in_flight', attempts = attempts + 1, updated_at = ?1, rejected_status = NULL
                  WHERE profile = ?2 AND request_id = ?3",
                 params![now, self.profile(), request_id],
             )
@@ -1547,6 +1690,8 @@ impl LocalCompanionStore {
             claim_id: row.get(14)?,
             claim_expires_at: row.get(15)?,
             workstation_id: row.get(16)?,
+            progress_edits: row.get(17)?,
+            edited_after_request: row.get(18)?,
             created_at: row.get(11)?,
             updated_at: row.get(12)?,
         })
@@ -1637,6 +1782,14 @@ fn ensure_team_binding_columns(conn: &Connection) -> Result<()> {
         (
             "workstation_id",
             "ALTER TABLE companion_team_bindings ADD COLUMN workstation_id TEXT",
+        ),
+        (
+            "progress_edits",
+            "ALTER TABLE companion_team_bindings ADD COLUMN progress_edits INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "edited_after_request",
+            "ALTER TABLE companion_team_bindings ADD COLUMN edited_after_request TEXT",
         ),
     ] {
         if !existing.iter().any(|c| c == col) {
@@ -1742,4 +1895,175 @@ fn sanitize_error_summary(raw: &str) -> String {
         .chars()
         .filter(|c| !c.is_control() || *c == ' ')
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_edits_survive_reconnect_and_identical_writes_invalidate_old_receipts() {
+        let root = std::env::temp_dir().join(format!("awr-progress-{}", Id::new()));
+        let store = LocalCompanionStore::open(&root).unwrap();
+        store
+            .attach_binding("host", "thread", "work", Some("session"), "model")
+            .unwrap();
+        let action = store
+            .update_progress("host", "thread", "Verify", None, &[], false)
+            .unwrap();
+        assert!(action.action_edited() && !action.digest_edited() && !action.loops_edited());
+        let digest = store
+            .update_progress("host", "thread", "Verify", Some("Draft"), &[], false)
+            .unwrap();
+        assert!(digest.digest_edited() && !digest.loops_edited());
+        let clear = || {
+            store
+                .update_progress("host", "thread", "Verify", None, &[], true)
+                .unwrap()
+        };
+        clear();
+        let mut previous = store
+            .attach_binding("host", "thread", "work", Some("session"), "model")
+            .unwrap();
+        assert!(previous.action_edited() && previous.digest_edited() && previous.loops_edited());
+        assert!(json!(previous).get("progress_edits").is_none());
+        let repeated = clear();
+        previous.updated_at = repeated.updated_at;
+        assert!(
+            store
+                .mark_binding_finished(&previous, "stale")
+                .unwrap()
+                .is_none()
+        );
+        let saved = store
+            .mark_binding_published(&repeated, "current")
+            .unwrap()
+            .unwrap();
+        assert!(!saved.action_edited() && !saved.digest_edited() && !saved.loops_edited());
+        assert!(saved.open_loops_explicit && saved.open_loops.is_empty());
+
+        let again = clear();
+        assert!(again.action_edited() && !again.digest_edited() && again.loops_edited());
+        let switched = store
+            .upsert_binding("host", "thread", "work", Some("new"), "model")
+            .unwrap();
+        assert!(!switched.action_edited() && !switched.digest_edited() && !switched.loops_edited());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_bindings_keep_their_progress_without_new_edit_flags() {
+        let root = std::env::temp_dir().join(format!("awr-progress-{}", Id::new()));
+        let store = LocalCompanionStore::open(&root).unwrap();
+        store
+            .attach_binding("host", "thread", "work", Some("session"), "model")
+            .unwrap();
+        store
+            .update_progress("host", "thread", "Verify", Some("Draft"), &[], true)
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE companion_team_bindings DROP COLUMN progress_edits;
+             ALTER TABLE companion_team_bindings DROP COLUMN edited_after_request;
+             ALTER TABLE companion_team_outbox DROP COLUMN rejected_status;",
+            )
+            .unwrap();
+        drop(store);
+
+        let upgraded = LocalCompanionStore::open(&root).unwrap();
+        let binding = upgraded.list_active_bindings().unwrap().pop().unwrap();
+        assert_eq!(binding.next_action.as_deref(), Some("Verify"));
+        assert_eq!(binding.digest.as_deref(), Some("Draft"));
+        assert!(binding.open_loops_explicit && binding.open_loops.is_empty());
+        assert!(!binding.action_edited() && !binding.digest_edited() && !binding.loops_edited());
+        assert!(upgraded.checkpoint_sends(&binding).unwrap().is_empty());
+        drop(upgraded);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revocation_does_not_turn_uncertain_sends_into_rejections() {
+        let root = std::env::temp_dir().join(format!("awr-progress-{}", Id::new()));
+        let store = LocalCompanionStore::open(&root).unwrap();
+        let binding = store
+            .attach_binding("host", "thread", "work", Some("session"), "model")
+            .unwrap();
+        for id in ["unresolved", "retry", "denied"] {
+            store.enqueue_outbox(&OutboxEntryDraft {
+                request_id: id.into(),
+                project_key: "demo".into(),
+                actor_id: None, client_id: None,
+                work_id: "work".into(),
+                session_id: Some("session".into()),
+                op: "session.checkpoint".into(),
+                semantic_summary: "Check credit".into(),
+                payload: json!({"op":"session.checkpoint","request_id":id,"work_id":"work","args":{"session_id":"session"}}),
+                expected_versions: json!({}), ttl_ms: None,
+            }).unwrap();
+            store.mark_outbox_in_flight(id).unwrap();
+        }
+        store.mark_outbox_in_flight("retry").unwrap();
+        store.note_checkpoint_rejection("retry", 403).unwrap();
+        store.note_checkpoint_rejection("denied", 403).unwrap();
+        store.purge_current_profile_on_revocation().unwrap();
+        assert_eq!(
+            store.checkpoint_sends(&binding).unwrap(),
+            vec![
+                ("denied".into(), true),
+                ("retry".into(), false),
+                ("unresolved".into(), false)
+            ]
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn progress_receipt_preserves_concurrent_edits_and_binding_identity() {
+        let root = std::env::temp_dir().join(format!("awr-progress-{}", Id::new()));
+        let store = LocalCompanionStore::open(&root).unwrap();
+        let mut original = store
+            .attach_binding("host", "thread", "work", Some("session"), "model")
+            .unwrap();
+        let edited = LocalCompanionStore::open(&root)
+            .unwrap()
+            .update_progress(
+                "host",
+                "thread",
+                "Verify",
+                Some("Draft"),
+                &["Review".into()],
+                false,
+            )
+            .unwrap();
+        // Exercise the field comparisons even if the two writes took different milliseconds.
+        original.updated_at = edited.updated_at;
+        assert!(
+            store
+                .record_binding_progress_receipt(&original, "late", true, &original)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut progress = original.clone();
+        progress.remote_session_id = Some("other".into());
+        progress.model = "other".into();
+        progress.next_action = Some("Reconcile".into());
+        let saved = store
+            .record_binding_progress_receipt(&edited, "published", false, &progress)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.remote_session_id, edited.remote_session_id);
+        assert_eq!(saved.model, edited.model);
+        assert_eq!(saved.status, "active");
+        assert_eq!(saved.last_published_ref.as_deref(), Some("published"));
+        assert_eq!(saved.next_action, progress.next_action);
+        assert!(saved.digest.is_none());
+        assert!(saved.open_loops.is_empty());
+        assert!(!saved.open_loops_explicit);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
