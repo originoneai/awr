@@ -235,10 +235,22 @@ Ops-only (`awr-server access` as owner). Application MCP cannot reach these:
 | Guarded restore preview / apply | `backup-restore-preview` / `backup-restore-apply` |
 | Rebuild preview / apply | `backup-rebuild-preview` / `backup-rebuild-apply` |
 
-Wrapper: [`scripts/team-deploy/backup.sh`](../../../scripts/team-deploy/backup.sh).
+[`scripts/team-deploy/backup.sh`](../../../scripts/team-deploy/backup.sh) wraps
+manifest creation and inspection only.
 
-Restore mints a new coordinator epoch, revokes restored credentials, and fails
-pending outbox rather than replaying it ([team-postgres.md](team-postgres.md)).
+For projects with workstreams enabled, `backup-restore-apply` changes the
+coordinator epoch and fails pending and sending outbox entries without replay.
+**Restored credentials may still grant access.** In `verified_fencing` mode,
+`receipt.report.credentials_revoked` is `false`. Before reopening access, use
+`awr-server access inspect` for each affected actor and client. Compare grants
+and credentials with current policy, including revocations since the backup.
+[Revoke or rotate credentials as needed](team-operator-access.md#change-rotate-or-revoke-access).
+
+Legacy `ImportStore::restore` rejects projects with workstreams enabled and
+revokes credentials across the tenant on commit. Before resuming work on
+either path, [confirm each resource has installed its barrier](team-postgres.md#import-freeze-and-restore-integrity-schema-9)
+and reconcile uncertain effects.
+
 Keep matching **program + schema + config + source** snapshots for rollback
 ([team-publish-entrypoint.md](team-publish-entrypoint.md)).
 
