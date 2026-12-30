@@ -78,7 +78,7 @@ pub(super) fn add(schema: &mut Value) {
         "properties":{
             "allow_self_approve_ordinary":{"type":"boolean"},
             "delivery_completion_policy":{"type":"string"}
-        },"description":"Optional ordinary planning policy; grants no authority and cannot downgrade independent delivery review."
+        },"description":"Optional on creation. Writers without approval rights require a different member to approve. Preview shows the effective policy. Independent delivery review still applies."
     });
 }
 

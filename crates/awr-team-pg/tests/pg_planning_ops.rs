@@ -947,6 +947,43 @@ async fn reserved_edit_resume_does_not_bump_revision_again() {
         .unwrap()
         .get(0);
     assert_eq!(revision, 2);
+    assert_eq!(
+        again["result"]["self_approve_policy"],
+        edited["result"]["self_approve_policy"]
+    );
+
+    // A different request applied identical changes, while this one was
+    // reserved. Content alone cannot prove who committed the new revision.
+    rewind_receipt(
+        &admin,
+        "edit-once",
+        "planning.edit_draft",
+        &candidate_id,
+        Some(1),
+    )
+    .await;
+    admin
+        .execute(
+            "UPDATE awr_team.planning_candidate_history SET edit_request_id='concurrent-edit'
+         WHERE tenant_id=$1 AND project_id=$2 AND candidate_id=$3 AND draft_revision=2",
+            &[&TENANT, &PROJECT, &candidate_id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.planning_draft(TENANT, PROJECT, A, &edit).await,
+        Err(PgError::Protocol(_))
+    ));
+    let status = admin
+        .query_one(
+            "SELECT status, (SELECT draft_revision FROM awr_team.planning_candidates WHERE id=$1)
+         FROM awr_team.planning_command_receipts WHERE request_id='edit-once'",
+            &[&candidate_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.get::<_, &str>(0), "reserved");
+    assert_eq!(status.get::<_, i32>(1), 2);
 }
 
 #[tokio::test]
@@ -1656,6 +1693,7 @@ async fn create_retry_of_the_same_creation_still_resumes() {
             "draft_revision": 1,
             "candidate_digest": first["result"]["candidate_digest"],
             "state": "drafting",
+            "self_approve_policy": OrdinaryPlanningSelfApprovePolicy::ordinary_default(),
             "resumed": true,
         })
     );

@@ -2779,3 +2779,41 @@ async fn schema40_upgrade_preserves_legacy_provenance_and_is_atomic_and_repeatab
     assert!(admin.batch_execute("UPDATE awr_team.executions SET workspace_effects_settled=true WHERE id='legacy-run'").await.is_err());
     assert!(admin.batch_execute("UPDATE awr_team.executions SET admission_mode='caller_managed' WHERE id='legacy-run'").await.is_err());
 }
+
+#[tokio::test]
+async fn planning_upgrade_preserves_prior_policy_without_inventing_an_editor() {
+    let (_guard, admin, _) = common::historical_team_schema(77).await;
+    admin.batch_execute(r#"
+        INSERT INTO awr_team.tenants(id,name,status) VALUES ('t','Team','active');
+        INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status)
+            VALUES ('t','p','project','team','e','active');
+        INSERT INTO awr_team.planning_candidates(
+            tenant_id,project_id,id,author_person_id,author_actor_id,author_client_id,
+            baseline_digest,baseline_epoch,draft_revision,candidate_digest,state,
+            changes_json,self_approve_policy_json,delivery_completion_policy)
+        VALUES ('t','p','draft','member','author','client','base','e',1,'digest','drafting',
+            '[]','{"allow_self_approve_ordinary":true,"delivery_completion_policy":"independent_review"}',
+            'independent_review');
+        INSERT INTO awr_team.planning_candidate_history(
+            tenant_id,project_id,candidate_id,draft_revision,candidate_digest,changes_json,actor_id,client_id)
+        VALUES ('t','p','draft',1,'digest','[]','author','client');
+    "#).await.unwrap();
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    let row = admin
+        .query_one(
+            "SELECT c.requested_allow_self_approve_ordinary, h.editor_person_id, h.actor_id,
+                c.self_approve_policy_json, h.candidate_digest
+         FROM awr_team.planning_candidates c JOIN awr_team.planning_candidate_history h
+           ON (c.tenant_id,c.project_id,c.id)=(h.tenant_id,h.project_id,h.candidate_id)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Option<bool>>(0), None);
+    assert_eq!(row.get::<_, Option<String>>(1), None);
+    assert_eq!(row.get::<_, &str>(2), "author");
+    assert_eq!(row.get::<_, Value>(3)["allow_self_approve_ordinary"], true);
+    assert_eq!(row.get::<_, &str>(4), "digest");
+}
