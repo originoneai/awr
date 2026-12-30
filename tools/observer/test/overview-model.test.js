@@ -441,17 +441,23 @@ test('overview-model fails closed instead of joining an older-generation flight'
   const revoked = await call();
   assert.equal(revoked.error.code, 'SessionExpired');
   state.sessionRevoked = false;
-  let settled = false;
-  const incoming = call().then((result) => { settled = true; return result; });
-  await delay(30);
-  const settledBeforeRelease = settled;
-  release();
+  const incoming = call();
+  try {
+    // Keep the old read blocked until the new poll has made its own access decision.
+    const first = await Promise.race([
+      incoming.then(() => 'current'),
+      oldFlight.then(() => 'previous'),
+    ]);
+    assert.equal(first, 'current', 'a new session must not wait on an earlier read');
+  } finally {
+    release();
+  }
   const [incomingResult, oldResult] = await Promise.all([incoming, oldFlight]);
-  assert.equal(settledBeforeRelease, true, 'the new poll must fail before the old flight settles');
   assert.equal(incomingResult.ok, false);
   assert.equal(incomingResult.error.code, 'Unauthenticated');
   assert.equal(oldResult.ok, false);
   assert.equal(state.calls.filter((query) => query.op === 'work.list').length, 1);
+  assert.deepEqual(reviewIds(state), [WORK], 'the blocked read must receive its task before it is discarded');
   const recovered = await call();
   assert.equal(recovered.ok, true, JSON.stringify(recovered));
 });
