@@ -18,7 +18,7 @@ pub(super) fn add(schema: &mut Value) {
             "scope_paths":strings,
             "acceptance":strings,
             "required_dependencies":strings,
-            "completion_policy":{"type":"string","description":"Existing supported policy label; cannot forge completion."},
+            "completion_policy":{"type":"string","description":"Task review only. For simulated members use capabilities.simulated_member_review.policy."},
             "definition_state":{"type":"string","enum":["draft","enabled","archived","cancelled"]},
             "dependency_acceptance":{"type":"object","additionalProperties":{
                 "oneOf":[
@@ -75,10 +75,11 @@ pub(super) fn add(schema: &mut Value) {
     schema["properties"]["self_approve_policy"] = json!({
         "type":["object","null"],"additionalProperties":false,
         "required":["allow_self_approve_ordinary","delivery_completion_policy"],
+        "examples":[awr_team::OrdinaryPlanningSelfApprovePolicy::independent_approval()],
         "properties":{
             "allow_self_approve_ordinary":{"type":"boolean"},
-            "delivery_completion_policy":{"type":"string"}
-        },"description":"Optional on creation. Writers without approval rights require a different member to approve. Preview shows the effective policy. Independent delivery review still applies."
+            "delivery_completion_policy":{"type":"string","description":"Project review requirement. Keep it separate from each task's completion_policy."}
+        },"description":"Optional on creation. Without approval rights the service requires another member. Preview shows the effective policy."
     });
 }
 
@@ -87,7 +88,7 @@ mod tests {
     use super::*;
     use awr_team::{
         CrossWorkstreamReviewAssurance, DependencyAcceptanceMode, DraftChange,
-        DraftDefinitionState, DraftOpKind, ExecutionSettlementMode,
+        DraftDefinitionState, DraftOpKind, ExecutionSettlementMode, ExecutionSettlementPolicy,
         OrdinaryPlanningSelfApprovePolicy, TaskDraft,
     };
     use awr_team_pg::PlanningDraftRequest;
@@ -487,6 +488,38 @@ mod tests {
         assert!(
             parsed.validate_for_create().is_err(),
             "Edits may retain fields; creates must declare them"
+        );
+    }
+
+    #[test]
+    fn plan_approval_example_keeps_the_work_review_policy_separate() {
+        let schema = advertised();
+        let policy = &schema["properties"]["self_approve_policy"];
+        let example = &policy["examples"][0];
+        let caps = awr_team_pg::SourceStore::planning_capabilities();
+        assert_eq!(
+            example,
+            &caps["independent_approval"]["self_approve_policy"]
+        );
+        assert_eq!(
+            caps["independent_approval"]["approver_action"],
+            "planning.approve"
+        );
+        assert_eq!(example["allow_self_approve_ordinary"], false);
+        assert_eq!(example["delivery_completion_policy"], "independent_review");
+        assert!(policy.get("default").is_none());
+        let request: PlanningDraftRequest = serde_json::from_value(json!({
+            "protocol_version":1,"request_id":"plan-review","mode":"create",
+            "self_approve_policy":example,
+            "changes":[{"op":"create_task","after":task()}]
+        }))
+        .unwrap();
+        let approval = request.self_approve_policy.unwrap();
+        assert!(!approval.allow_self_approve_ordinary);
+        assert_eq!(approval.delivery_completion_policy, "independent_review");
+        assert_eq!(
+            request.changes[0].after.completion_policy,
+            ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY
         );
     }
 

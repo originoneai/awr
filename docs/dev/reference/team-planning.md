@@ -317,7 +317,25 @@ unchanged, and existing executions need verification against the activated
 contract. Each dependent task must explicitly select the applicable
 `simulated_member_independent` assurance.
 
-## Ordinary planning self-approval
+## Plan approval and task review
+
+Choose who can approve the plan separately from how each task will be
+reviewed. For example, a manager may ask another member to approve an
+integration plan while two Agents implement and review its tasks.
+
+* For a separate plan approver, use the object returned by
+  `capabilities.planning.independent_approval.self_approve_policy` on creation.
+  The approver needs `planning.approve` for the affected work. A task reviewer
+  listed by `team.reviewers` may lack that permission.
+* Set each task's review method in `changes[].after.completion_policy`.
+  For simulated member review, take the value from
+  `capabilities.simulated_member_review.policy`. The plan retains the
+  project's `independent_review` requirement.
+
+Check the effective policy in the preview. The preset grants no permissions.
+The server checks the member's current permissions when they approve.
+
+### Ordinary planning self-approval
 
 The optional nullable `self_approve_policy` object has exactly two required fields:
 

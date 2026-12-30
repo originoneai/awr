@@ -1420,6 +1420,10 @@ impl SourceStore {
             "suggestion_adds_formal_work": false,
             "hard_delete_history_allowed": false,
             "forge_completion_via_status_allowed": false,
+            "independent_approval": {
+                "approver_action": awr_team::Action::PlanningApprove.as_str(),
+                "self_approve_policy": OrdinaryPlanningSelfApprovePolicy::independent_approval()
+            },
             "approve_publish_separated": true,
             "approval_bound_to_candidate_digest": true,
             "source_writeback": "tmcp_022"
