@@ -30,6 +30,7 @@ import type { ProjectListModel } from '../components/projects/project-list-model
 import { ObservationForbidden } from '../components/states';
 import { workbenchAgentName, workbenchDisplayText } from '../components/workbench/model';
 import { projectOwnerNames, readableNarrative, readsAsName, workLabel } from '../core/observation';
+import { projectNameSource } from '../core/observation/owner';
 import { containsDiagnosticContent } from '../core/observation/readable';
 import { hasObservationValue } from '../core/observation/values';
 import type { ChainNode, DerivedTask, OverviewPart } from '../core/overview';
@@ -120,11 +121,6 @@ function safePersonName(raw: unknown, language: string, fallback: string): strin
   return typeof raw === 'string' && readsAsName(raw.trim())
     ? raw.trim()
     : humanText('nameUnavailable', language);
-}
-
-function safeAgentName(raw: string | null | undefined, language: string, fallback: string): string {
-  const stripped = workbenchAgentName(raw, '');
-  return stripped ? sanitizeHumanText(stripped, language, fallback, 60) : fallback;
 }
 
 function partNames(parts: readonly OverviewPart[], t: TFunction): string {
@@ -281,11 +277,13 @@ function blockerMeta(blocker: ProjectBlockerItem, t: TFunction, language: string
 function ProjectHandoffsView({
   project,
   tasks,
+  reportSources,
   taskOwnerName,
   onOpenTask,
 }: {
   project: string;
   tasks: readonly DerivedTask[];
+  reportSources: ProjectListModel['input']['tasks']['items'];
   taskOwnerName: (task: DerivedTask) => string | null;
   onOpenTask: (workId: string) => void;
 }) {
@@ -327,6 +325,16 @@ function ProjectHandoffsView({
     };
   });
 
+  // The bridge takes agentName from the report. Session activity does not identify its author.
+  function reporter(task: DerivedTask, index: number) {
+    const source = reportSources?.[index];
+    const unknown = t('projectDependencies.handoffs.reporterUnknown');
+    if (!task.id || !source?.report || source.projectId !== project || source.id !== task.id || !task.agentName) {
+      return <span className="project-deps-dim">{unknown}</span>;
+    }
+    return safePersonName(workbenchAgentName(task.agentName, ''), language, unknown);
+  }
+
   const responsibilityRows: DataTableRow[] = tasks.map((task, idx) => ({
     key: task.id ?? `task-${idx}`,
     onOpen: task.id ? () => onOpenTask(task.id!) : undefined,
@@ -335,9 +343,7 @@ function ProjectHandoffsView({
         {safeTitle(task.title, language, t('projectDependencies.detail.taskUnnamed'))}
       </span>,
       taskOwnerName(task) ?? <span className="project-deps-dim">{t('projectDependencies.detail.ownerUnknown')}</span>,
-      task.agentName
-        ? safeAgentName(task.agentName, language, t('projectDependencies.handoffs.noAgent'))
-        : <span className="project-deps-dim">{t('projectDependencies.handoffs.noAgent')}</span>,
+      reporter(task, idx),
       <TaskStatusTag status={task.status} live={task.agentActive === true} />,
     ],
   }));
@@ -353,7 +359,7 @@ function ProjectHandoffsView({
           columns={[
             { key: 'task', title: t('projectDependencies.handoffs.ownerColumn'), width: '34%' },
             { key: 'owner', title: t('projectDependencies.handoffs.assigneeColumn'), width: 120 },
-            { key: 'agent', title: t('projectDependencies.handoffs.agentColumn'), width: 136, hideOnSmall: true },
+            { key: 'reporter', title: t('projectDependencies.handoffs.reporterColumn'), width: 136, hideOnSmall: true },
             { key: 'status', title: t('projectDependencies.handoffs.statusColumn'), width: 136 },
           ]}
           rows={responsibilityRows}
@@ -439,9 +445,8 @@ export function ProjectDependencies({ project }: { project: string }) {
     ? (modelQuery.data as ProjectListModel)
     : undefined;
   const dependenciesData = dependencies.data?.result.data;
-  const taskOwnerName = useMemo(() => projectOwnerNames(
-    modelQuery.isError || overview.isError ? undefined : modelData, overview.data,
-  ), [modelQuery.isError, overview.isError, modelData, overview.data]);
+  const nameModel = modelQuery.isError || overview.isError ? undefined : modelData;
+  const taskOwnerName = useMemo(() => projectOwnerNames(nameModel, overview.data), [nameModel, overview.data]);
 
   const derived = useMemo(() => deriveProjectDependencies({
     projectKey: project,
@@ -535,6 +540,7 @@ export function ProjectDependencies({ project }: { project: string }) {
           <ProjectHandoffsView
             project={project}
             tasks={derived.derived?.tasks ?? []}
+            reportSources={projectNameSource(nameModel, overview.data)?.input.tasks?.items}
             taskOwnerName={taskOwnerName}
             onOpenTask={openTask}
           />

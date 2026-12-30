@@ -55,20 +55,27 @@ export function groupedOwnerMatches(work: TeamWork | undefined, personId: string
   return reason == null && at(owner, ['value', 'person_id']) === personId;
 }
 
-/** A second read can rule out a name, but cannot supply a missing one. */
-export function projectOwnerNames(model?: TeamOverviewModelResponse, overview?: TeamOverviewResponse) {
+/** A cached name is usable only within the same project and viewer's current read. */
+export function projectNameSource(model?: TeamOverviewModelResponse, overview?: TeamOverviewResponse) {
   const plane = model?.freshness?.authoritative;
   const viewer = model?.input?.options?.views?.me?.personId;
   const reader = overview?.identity?.person_id;
   if (!model || model.ordering === 'incomparable' || plane?.comparison === 'incomparable'
     || plane?.status === 'stale' || plane?.status === 'failed'
     || (overview && overview.project !== model.project) || (viewer && reader && viewer !== reader)) {
-    return () => null;
+    return undefined;
   }
+  return model;
+}
+
+/** A second read can rule out a name, but cannot supply a missing one. */
+export function projectOwnerNames(model?: TeamOverviewModelResponse, overview?: TeamOverviewResponse) {
+  const source = projectNameSource(model, overview);
+  if (!source) return () => null;
   const rows = new Map<string, TeamWork | null>();
   for (const work of overview?.works ?? []) rows.set(work.key, rows.has(work.key) ? null : work);
   return (task: DerivedTask | null | undefined): string | null => {
-    if (!task?.id || !task.owner || (task.projectId && task.projectId !== model.project)) return null;
+    if (!task?.id || !task.owner || (task.projectId && task.projectId !== source.project)) return null;
     const work = rows.get(task.id);
     if (work === null || !groupedOwnerMatches(work, task.owner.id)) return null;
     return taskOwnerName(task);

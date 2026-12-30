@@ -11,6 +11,29 @@ interface DeliveryInputs {
 
 const present = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
 
+// The pending pointer belongs to the whole project. Only the selected work's
+// publication and its status history identify which update the user is seeing.
+export function projectRecordStatus(
+  workId: string, publicationId: string, completionId?: string | null, status?: JsonObject,
+) {
+  if (status?.work_id !== workId) return 'statusUnknown';
+  const entry = asArray(status.history).map(asObject).find((row) =>
+    row?.work_id === workId && row.publication_id === publicationId);
+  if (!entry) return 'statusUnknown';
+  if (entry.phase === 'conflict' || entry.phase === 'failed') return 'recordsUnconfirmed';
+  if (status.source_observation !== 'observed') return 'statusUnknown';
+  if (entry.phase === 'pending' || entry.phase === 'source_written') {
+    return status.pending_publication_id === publicationId ? 'recordsPending' : 'statusUnknown';
+  }
+  // A verification update can be confirmed before the completion is recorded.
+  if (completionId && at(entry, ['confirmation', 'completion_reference', 'receipt_id']) !== completionId) {
+    return 'statusUnknown';
+  }
+  return entry.phase === 'confirmed' && entry.source_current === true
+    && status.source_synchronized === true && status.cursor_current === true && status.projection_current === true
+    ? 'recordsUpdated' : 'statusUnknown';
+}
+
 /** A summary may carry the same display name as a required check. */
 export function criterionCheckOutcome(snapshot: WorkSnapshotData, check: AcceptanceEvidenceCheck): string {
   const verified = (snapshot.observation?.five_facts ?? snapshot.five_facts)?.verified;
