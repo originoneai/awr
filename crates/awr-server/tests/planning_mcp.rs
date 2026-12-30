@@ -64,8 +64,11 @@ fn http() -> reqwest::Client {
         .unwrap()
 }
 async fn connect(server: &Server, token: &str) -> Client {
+    connect_with_http(server, token, http()).await
+}
+async fn connect_with_http(server: &Server, token: &str, client: reqwest::Client) -> Client {
     let transport = StreamableHttpClientTransport::with_client(
-        http(),
+        client,
         StreamableHttpClientTransportConfig::with_uri(format!("{}/one/mcp", server.url))
             .auth_header(token),
     );
@@ -2666,7 +2669,14 @@ async fn generated_package_above_upload_file_limit_activates_through_http_and_mc
     let bound = registered_planning_source(&source).await;
     grow_registered_ledger(&bound.root, 605, 1_200);
     let server = start(read).await;
-    let client = connect(&server, A).await;
+    // This checks package capacity and exact replay, including a full rebuild
+    // of 605 tasks in debug mode. Keep ordinary requests on the short timeout.
+    let package_http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let client = connect_with_http(&server, A, package_http).await;
     let selection = reviewed_mcp_draft(&client, "SIZE-ACTIVATION").await;
     let body = json!({"protocol_version":1,"request_id":"generated-package-size-activation",
         "candidate_id":selection["candidate_id"],"candidate_digest":selection["candidate_digest"],

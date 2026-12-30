@@ -1352,7 +1352,11 @@ async fn schema63_planning_rejection_upgrade_is_atomic_and_preserves_earlier_can
         .await
         .unwrap()
         .get(0);
-    assert_eq!(after, before);
+    // The new column is absent on v62. It must be NULL after upgrade,
+    // and every field present on the original candidate must be unchanged.
+    let mut expected = before;
+    expected["requested_allow_self_approve_ordinary"] = Value::Null;
+    assert_eq!(after, expected);
     let table = admin
         .query_one(
             "SELECT relrowsecurity,relforcerowsecurity,
