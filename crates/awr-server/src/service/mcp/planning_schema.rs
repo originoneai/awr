@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 pub(super) fn add(schema: &mut Value) {
     schema["properties"]["allowed_spec_roots"]["description"] = json!(
-        "Optional project-relative roots for every task's scope_paths, including code, tests and specifications (for example src, public and test). Each scope path must equal a root or lie beneath it. Empty roots retain project-relative path validation. Declared roots grant no additional authority."
+        "Every scope_paths entry (code, tests, specs) must equal or fall under a listed project-relative root. Empty allows any valid project-relative path. Roots grant no rights."
     );
     let strings = json!({"type":"array","items":{"type":"string"}});
     schema["$defs"] = json!({"TaskDraft":{
@@ -34,9 +34,9 @@ pub(super) fn add(schema: &mut Value) {
                      }}}
                 ]},"description":"Nonempty map of required predecessors. Omission retains source policy; null is rejected."},
             "hard_rules":{"type":"array","items":{"type":"string"},
-                "description":"Omission retains source values; a list replaces them. Null is rejected."},
+                "description":"Omit to keep source values. A list replaces. No null."},
             "verification_requirements":{"type":"array","items":{"type":"string"},
-                "description":"Workspace create_task requires a nonempty list of nonblank check names. Omit on edits to retain source checks. Null is rejected. For workspace-only tasks specify readable evidence and review. Reserve routes for repository delivery."},
+                "description":"Workspace create_task needs nonblank check names (one or more). Omit to keep source values. No null. Use readable evidence and review for workspace-only tasks, routes for repository delivery."},
             "execution_settlement":{"type":"object","additionalProperties":false,
                 "required":["mode","workspace_id"],
                 "properties":{
@@ -54,14 +54,14 @@ pub(super) fn add(schema: &mut Value) {
                     "when":{"type":"string"},
                     "then":{"type":"string"},
                     "check_id":{"type":["string","null"],"minLength":1,"maxLength":128}
-                }},"description":"Omission retains source examples; a list replaces them. Null is rejected. Entries with check_id require id."},
+                }},"description":"Omit to keep source values. A list replaces. No null. check_id requires id."},
             "workstream":{"type":["string","null"],"description":"Owning workstream external key; required for creating source-backed tasks."},
             "split_from":{"type":["string","null"]},
             "split_children":strings
         }
     }});
     schema["properties"]["changes"]["description"] = json!(
-        "Send full task definitions. Keep required_dependencies and dependency_acceptance when correcting other fields. For existing work, omitted dependency_acceptance, hard_rules, verification_requirements, execution_settlement and examples retain source values. Replacements need exact prior values in before. New workspace tasks need scope_paths and verification_requirements."
+        "Send full tasks. Preserve required_dependencies and dependency_acceptance on unrelated edits. Omit dependency_acceptance, hard_rules, verification_requirements, execution_settlement or examples to retain source values. Supply exact prior values in before for replacements. New workspace tasks need scope_paths and verification_requirements."
     );
     schema["properties"]["changes"]["items"] = json!({
         "type":"object","additionalProperties":false,"required":["op","after"],
@@ -78,8 +78,8 @@ pub(super) fn add(schema: &mut Value) {
         "examples":[awr_team::OrdinaryPlanningSelfApprovePolicy::independent_approval()],
         "properties":{
             "allow_self_approve_ordinary":{"type":"boolean"},
-            "delivery_completion_policy":{"type":"string","description":"Project review requirement. Keep it separate from each task's completion_policy."}
-        },"description":"Optional on creation. Without approval rights the service requires another member. Preview shows the effective policy."
+            "delivery_completion_policy":{"type":"string","description":"Project review, separate from task completion_policy."}
+        },"description":"Optional on creation. Writers lacking approval rights need another approver. Preview shows the policy."
     });
 }
 
