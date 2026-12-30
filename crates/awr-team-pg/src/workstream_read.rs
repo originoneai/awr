@@ -2798,20 +2798,23 @@ fn read_scoped_op<'a>(
             "session.inspect" | "work.recovery" => {
                 let work = resolved.work_item_id.as_ref().ok_or(PgError::Forbidden)?;
                 let session = q.session_id.as_deref();
-                let current_contract: String = tx.query_one("SELECT contract_hash FROM awr_team.work_contracts
-                WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-                &[&tenant,&project,&auth.snapshot,&work]).await?.get(0);
+                // The reopen belongs to the work, even when a session has no checkpoint.
                 let boundary = crate::workstream_command::reopen::LAST_REOPEN_SQL;
-                let rows=tx.query(&format!("SELECT s.id,s.state,s.session_version,c.id,c.context_hash,c.contract_hash,c.next_action,c.open_loops_json,
-                  COALESCE(c.observed_revision<({boundary}),false)
+                let contract = tx.query_one(&format!("SELECT contract_hash,({boundary}) FROM awr_team.work_contracts
+                WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND scope_id='main' AND snapshot_id=$4"),
+                &[&tenant,&project,&work,&auth.snapshot]).await?;
+                let current_contract: String = contract.get(0);
+                let latest_reopen_revision: Option<i64> = contract.get(1);
+                let rows=tx.query("SELECT s.id,s.state,s.session_version,c.id,c.context_hash,c.contract_hash,c.next_action,c.open_loops_json,
+                  COALESCE(c.observed_revision<$7::bigint,false)
                 FROM awr_team.sessions s JOIN awr_team.workstream_snapshot_ownership o
                   ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id AND o.work_id=s.work_id AND o.snapshot_id=$5
                   AND o.workstream_id=s.workstream_id AND o.ownership_version=s.ownership_version AND o.scope_id=s.scope_id
                 LEFT JOIN awr_team.checkpoints c ON c.tenant_id=s.tenant_id AND c.project_id=s.project_id
                   AND c.session_id=s.id AND c.id=s.latest_checkpoint_id
                 WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.workstream_id=$4 AND s.work_id=$3
-                  AND ($6::text IS NULL OR s.id=$6) ORDER BY c.created_at DESC NULLS LAST,s.id DESC LIMIT 2"),
-                &[&tenant,&project,&work,&stream,&auth.snapshot,&session]).await?;
+                  AND ($6::text IS NULL OR s.id=$6) ORDER BY c.created_at DESC NULLS LAST,s.id DESC LIMIT 2",
+                &[&tenant,&project,&work,&stream,&auth.snapshot,&session,&latest_reopen_revision]).await?;
                 let items:Vec<_>=rows.iter().map(|r|json!({"session_id":r.get::<_,String>(0),"state":r.get::<_,String>(1),"session_version":r.get::<_,i64>(2).to_string(),
                 "checkpoint_predates_reopen":r.get::<_,bool>(8),
                 "checkpoint_id":r.get::<_,Option<String>>(3),"context_hash":r.get::<_,Option<String>>(4),"contract_hash":r.get::<_,Option<String>>(5),
@@ -2824,6 +2827,7 @@ fn read_scoped_op<'a>(
                 // Checkpoints remain historical. Share the same current, scoped
                 // advice as work.observe without returning duplicate report bodies.
                 let mut result = json!({"items":items,"current_contract_hash":current_contract,"automatic_resume":false,
+                "latest_reopen_revision":latest_reopen_revision.map(|rev| rev.to_string()),
                 "checkpoint_actions_are_historical":true,"guidance":current["guidance"]});
                 if q.op == "work.recovery" {
                     result["reconciliation_coverage"] =

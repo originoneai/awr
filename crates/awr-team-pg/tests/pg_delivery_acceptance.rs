@@ -692,14 +692,19 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
         )
         .await
         .unwrap();
-    let reopened = integration_fixture::run(
-        reads,
-        SUPERVISOR,
+    let correction = command(
+        &prepare(reads, SUPERVISOR, "a").await,
         "supervised-correction",
         "delivery.reopen",
         args,
-    )
-    .await;
+    );
+    let result = Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR, correction))
+        .await
+        .unwrap();
+    let boundary = result["receipt"]["committed_project_revision"]
+        .as_str()
+        .unwrap();
+    let reopened = &result["receipt"]["data"];
     assert_eq!(reopened["previous_completion_id"], completed["receipt_id"]);
     assert_eq!(reopened["state"], "unclaimed");
     let after = delivered_flags(&f).await;
@@ -746,9 +751,13 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
     assert_ne!(item["execution_health"]["state"], "waiting");
 
     // Historical actions remain inspectable without guiding a new execution.
-    let mut history = query("session.inspect");
-    history.session_id = Some("session-a".into());
-    let history = reads.query(TENANT, PROJECT, A, history).await.unwrap();
+    let mut inspect = query("session.inspect");
+    inspect.session_id = Some("session-a".into());
+    let history = reads
+        .query(TENANT, PROJECT, A, inspect.clone())
+        .await
+        .unwrap();
+    assert_eq!(history["data"]["latest_reopen_revision"], boundary);
     let old = &history["data"]["items"][0];
     assert_eq!(old["checkpoint_id"], developer["checkpoint_id"]);
     assert_eq!(old["checkpoint_predates_reopen"], true);
@@ -867,6 +876,16 @@ async fn reopening_an_integrated_candidate_guides_its_developer_to_a_fresh_execu
     let report = Box::pin(commands.execute(TENANT, PROJECT, A, revision))
         .await
         .unwrap();
+    // The first fresh report advances the checkpoint while preserving the reopen boundary.
+    let refreshed = reads.query(TENANT, PROJECT, A, inspect).await.unwrap();
+    assert_ne!(refreshed["project_revision"], boundary);
+    assert_eq!(refreshed["data"]["latest_reopen_revision"], boundary);
+    let item = &refreshed["data"]["items"][0];
+    assert_eq!(
+        item["checkpoint_id"],
+        report["receipt"]["data"]["checkpoint_id"]
+    );
+    assert_eq!(item["checkpoint_predates_reopen"], false);
     let latest = reads.query(TENANT, PROJECT, A, current_view).await.unwrap();
     let active = &latest["data"];
     assert_eq!(

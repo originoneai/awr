@@ -403,7 +403,10 @@ impl PreparedWork {
     }
 }
 
+mod checkpoint_cache;
+
 pub(crate) struct TeamCheckpointInput<'a> {
+    pub local: Option<CompanionClientBinding>,
     pub request_id: &'a str,
     pub work_id: &'a str,
     pub session_id: &'a str,
@@ -411,7 +414,7 @@ pub(crate) struct TeamCheckpointInput<'a> {
     pub open_loops: Option<Vec<String>>,
     pub phase: Option<&'a str>,
     pub host_client: Option<&'a str>,
-    pub summary: &'a str,
+    pub summary: Option<&'a str>,
     pub artifacts: &'a [(&'a str, &'a str)],
 }
 
@@ -566,7 +569,30 @@ fn inspect_checkpoint_progress(
 }
 
 impl TeamCheckpointInput<'_> {
+    // Apply local defaults only after checking which delivery they belong to.
+    fn local_defaults(&mut self) -> String {
+        if let Some(local) = &self.local {
+            if self.next_action.is_none() {
+                self.next_action = local
+                    .next_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if local.open_loops_explicit || !local.open_loops.is_empty() {
+                self.open_loops = Some(local.open_loops.clone());
+            }
+        }
+        self.summary
+            .map(str::to_owned)
+            .or_else(|| self.local.as_ref()?.digest.clone())
+            .or_else(|| self.next_action.clone())
+            .unwrap_or_else(|| format!("Local companion checkpoint for {}", self.work_id))
+    }
+
     pub(crate) fn preview(&mut self) -> Value {
+        let summary = self.local_defaults();
         let pending = "<from current Team checkpoint if available>";
         let next_action = self
             .next_action
@@ -574,7 +600,7 @@ impl TeamCheckpointInput<'_> {
             .clone();
         let phase = self
             .phase
-            .unwrap_or_else(|| infer_checkpoint_phase(self.summary, &next_action));
+            .unwrap_or_else(|| infer_checkpoint_phase(&summary, &next_action));
         let args = build_checkpoint_args(
             self.session_id,
             "<from session.inspect>",
@@ -583,7 +609,7 @@ impl TeamCheckpointInput<'_> {
             self.open_loops
                 .get_or_insert_with(|| vec![pending.to_owned()]),
             phase,
-            self.summary,
+            &summary,
             self.artifacts,
             detected_client_info(self.host_client),
         );
@@ -606,7 +632,8 @@ impl TeamCheckpointInput<'_> {
 pub(super) fn submit_team_checkpoint(
     client: &TeamClient,
     input: &mut TeamCheckpointInput<'_>,
-    outbox: Option<&OutboxContext<'_>>,
+    store: &LocalCompanionStore,
+    binding: &TeamBinding,
     before_submit: impl FnOnce() -> awr_core::Result<()>,
 ) -> CliResult<Value> {
     let req_id = input.request_id;
@@ -621,6 +648,17 @@ pub(super) fn submit_team_checkpoint(
         work_ref,
         Some(&prepared.workstream_id),
     )?;
+    if let Some(local) = input.local.as_mut() {
+        checkpoint_cache::refresh_defaults(
+            store,
+            binding,
+            &prepared,
+            &inspected,
+            target_session,
+            local,
+        )?;
+    }
+    let summary = input.local_defaults();
     let version = inspect_checkpoint_progress(
         &prepared,
         &inspected,
@@ -636,7 +674,7 @@ pub(super) fn submit_team_checkpoint(
         .clone();
     let phase = input
         .phase
-        .unwrap_or_else(|| infer_checkpoint_phase(input.summary, &resolved_next));
+        .unwrap_or_else(|| infer_checkpoint_phase(&summary, &resolved_next));
     let args = build_checkpoint_args(
         target_session,
         &version,
@@ -644,7 +682,7 @@ pub(super) fn submit_team_checkpoint(
         &resolved_next,
         input.open_loops.get_or_insert_with(Vec::new),
         phase,
-        input.summary,
+        &summary,
         input.artifacts,
         detected_client_info(input.host_client),
     );
@@ -652,18 +690,18 @@ pub(super) fn submit_team_checkpoint(
     let recovery =
         format!("Check request {req_id} with `awr team command inspect` before retrying.");
     before_submit()?;
-    let scoped_outbox = outbox.map(|ctx| OutboxContext {
-        store: ctx.store,
-        project_key: ctx.project_key,
-        actor_id: ctx.actor_id,
-        client_id: ctx.client_id,
-        work_id: ctx.work_id,
+    let scoped_outbox = OutboxContext {
+        store,
+        project_key: &binding.project_key,
+        actor_id: binding.actor_id.as_deref(),
+        client_id: binding.client_id.as_deref(),
+        work_id: work_ref,
         workstream_id: Some(&prepared.workstream_id),
-        session_id: ctx.session_id,
-        semantic_summary: ctx.semantic_summary,
-    });
+        session_id: Some(target_session),
+        semantic_summary: &summary,
+    };
     let remote_response = client
-        .execute_command_with_outbox(&command, scoped_outbox.as_ref())
+        .execute_command_with_outbox(&command, Some(&scoped_outbox))
         .map_err(|mut failure| {
             if let CliFailure::TeamRemote {
                 report,
@@ -689,12 +727,10 @@ pub(super) fn submit_team_checkpoint(
             .is_some_and(|state| state != "active")
         || receipt.get("work_id").is_some_and(|id| id != work_ref)
     {
-        if let Some(ctx) = &scoped_outbox {
-            let _ = ctx.store.mark_outbox_manual_check(
-                req_id,
-                "Team checkpoint receipt did not match expected request/session",
-            );
-        }
+        let _ = store.mark_outbox_manual_check(
+            req_id,
+            "Team checkpoint receipt did not match expected request/session",
+        );
         return Err(CliFailure::client(
             "TeamResponseInvalid",
             "Team did not confirm this progress update. Check the request before retrying.",

@@ -532,13 +532,19 @@ impl ThreeStreamFixture {
             .to_string()
     }
 
-    async fn session_version(&self, token: &str, session_id: &str) -> String {
+    async fn inspect_session(&self, token: &str, session_id: &str) -> Value {
         let mut q = query("session.inspect");
         q.session_id = Some(session_id.into());
         let view = self.reads.query(TENANT, PROJECT, token, q).await.unwrap();
-        let session = &view["data"]["items"][0];
-        assert_eq!(session["session_id"], session_id);
-        session["session_version"].as_str().unwrap().to_owned()
+        assert_eq!(view["data"]["items"][0]["session_id"], session_id);
+        view["data"].clone()
+    }
+
+    async fn session_version(&self, token: &str, session_id: &str) -> String {
+        self.inspect_session(token, session_id).await["items"][0]["session_version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     async fn reopen_request(
@@ -1349,6 +1355,24 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
         current_before.1.unwrap()
     );
 
+    // The worker has no checkpoint. Its work and the affected consumer share
+    // the provider's reopen revision even across different workstreams.
+    let boundary = response["receipt"]["committed_project_revision"]
+        .as_str()
+        .unwrap();
+    let worker = f.inspect_session(PROVIDER_TOKEN, &worker_session).await;
+    assert_eq!(worker["latest_reopen_revision"], boundary);
+    assert_eq!(worker["items"][0]["checkpoint_id"], Value::Null);
+    assert_eq!(worker["items"][0]["checkpoint_predates_reopen"], false);
+    let consumer = f
+        .inspect_session(
+            CONSUMER_TOKEN,
+            current_report["session_id"].as_str().unwrap(),
+        )
+        .await;
+    assert_eq!(consumer["latest_reopen_revision"], boundary);
+    assert_eq!(consumer["items"][0]["checkpoint_predates_reopen"], true);
+
     // Both selections must already be cleared before a replacement exists.
     assert_eq!(
         f.work_runtime("provider-a").await,
@@ -1394,6 +1418,11 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
         (CONSUMER_TOKEN, "consumer-fixed", &fixed_report),
         (INDEPENDENT_TOKEN, "independent-c", &independent_report),
     ] {
+        let inspection = f
+            .inspect_session(token, report["session_id"].as_str().unwrap())
+            .await;
+        assert_eq!(inspection.get("latest_reopen_revision"), Some(&Value::Null));
+        assert_eq!(inspection["items"][0]["checkpoint_predates_reopen"], false);
         let unchanged = f.snapshot_observation(token, work).await;
         assert_eq!(
             unchanged["progress"]["checkpoint_id"],
