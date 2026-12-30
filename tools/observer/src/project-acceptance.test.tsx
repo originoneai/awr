@@ -161,7 +161,22 @@ function setupAcceptance({ failOps = [], failWith = {}, works = WORKS }: { failO
     reason_first_line: review.decisions[0]?.reason ?? null,
   }]]));
   const activity = { items: [], scope: 'self', next_cursor: null, chat_text_collected: false, tool_io_collected: false };
-  const payloads = { snapshots, reviews, completion, deliveryByWork, integration, rounds, activity };
+  const sourceStatus: Record<string, unknown> = {
+    work_id: WORK, source_observation: 'observed', confirmed_fingerprint: 'sha256:confirmed',
+    source_fingerprint: 'sha256:confirmed', source_synchronized: true, cursor_current: true,
+    projection_current: true, pending_publication_id: null, metadata_revision: '5',
+    history: [{
+      work_id: WORK, publication_id: 'publication-1', phase: 'confirmed', source_current: true,
+      source_synchronized_at_commit: true, source_written_observed: true,
+      confirmation: {
+        completion_reference: { receipt_id: COMPLETION },
+        operation_effects: { source_metadata_written: true, work_finalized: false },
+        effect_basis: 'this_publication_operation; not current_work_state',
+      },
+    }],
+    history_truncated: false,
+  };
+  const payloads = { sourceStatus, snapshots, reviews, completion, deliveryByWork, integration, rounds, activity };
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     let query: Record<string, unknown> | undefined;
@@ -199,7 +214,7 @@ function setupAcceptance({ failOps = [], failWith = {}, works = WORKS }: { failO
           break;
         case 'delivery.integration.inspect': data = integration; break;
         case 'delivery.source.status':
-          data = { work_id: WORK, source_observation: 'observed', confirmed_fingerprint: 'sha256:confirmed', source_fingerprint: 'sha256:confirmed', source_synchronized: true, cursor_current: true, projection_current: true, pending_publication_id: null, metadata_revision: '5', history: [{ phase: 'confirmed', source_synchronized_at_commit: true, source_written_observed: true, confirmation: { operation_effects: { source_metadata_written: true, work_finalized: false }, effect_basis: 'this_publication_operation; not current_work_state' } }], history_truncated: false };
+          data = sourceStatus;
           break;
         case 'delivery.exports': data = { adoption_available: true, adoption_version_policies: ['current_contract', 'fixed_delivery'], items: [], next_cursor: null, upstream_source_access: false }; break;
         case 'artifact.content':
@@ -539,6 +554,9 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     const collaboration = payloads.snapshots[WORK].observation.collaboration;
     collaboration.delivery_required = false;
     collaboration.candidate = null as never;
+    collaboration.publication = null as never;
+    Object.assign(collaboration.source_state, { observation: 'not_measured', source_synchronized: null });
+    Object.assign(payloads.sourceStatus, { source_synchronized: false, history: [] });
     collaboration.integration = null;
     payloads.reviews[WORK].submission.delivery_required = false;
     payloads.reviews[WORK].submission.candidate_current = false;
@@ -546,10 +564,68 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
     expect(screen.queryByTestId('acceptance-review-history')).toBeNull();
     expect(screen.queryByTestId('delivery-step-integration')).toBeNull();
+    expect(screen.queryByTestId('outcome-project-records')).toBeNull();
+    expect(calls.some(({ query }) => query?.op === 'delivery.source.status')).toBe(false);
     await returnToOutcomes();
     expect(screen.getByTestId(`acceptance-work-${WORK}`)).toBeTruthy();
     expect(calls.some(({ query }) => ['delivery.neutral.inspect', 'delivery.submission.describe',
       'delivery.integration.inspect', 'delivery.exports'].includes(String(query?.op)))).toBe(false);
+  });
+
+  it.each([
+    ['pending', WORK, 'publication-1', '等待更新项目记录', 'Waiting for project record updates'],
+    ['source_written', WORK, 'publication-1', '等待更新项目记录', 'Waiting for project record updates'],
+    ['pending', PAGE, 'publication-1', '结果未知', 'Outcome unknown'],
+    ['pending', WORK, 'other-publication', '结果未知', 'Outcome unknown'],
+    ['conflict', WORK, 'publication-1', '本次更新未确认', 'Update unconfirmed'],
+    ['failed', WORK, 'publication-1', '本次更新未确认', 'Update unconfirmed'],
+  ] as const)('checks the pending update against this work and publication (%s, %s, %s)', async (phase, work, pending, zh, en) => {
+    const { payloads } = setupAcceptance();
+    payloads.snapshots[WORK].observation.collaboration.publication.phase = phase;
+    Object.assign(payloads.sourceStatus, {
+      pending_publication_id: pending, source_synchronized: false,
+      history: [{ work_id: work, publication_id: 'publication-1', phase, source_current: false }],
+    });
+    await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    const card = screen.getByTestId('outcome-project-records');
+    expect(card.textContent).toContain(zh);
+    expect(card.textContent).not.toContain('已更新到项目记录');
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(card.textContent).toContain(en);
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+  });
+
+  it('does not attribute an old confirmation to a new publication', async () => {
+    const { payloads } = setupAcceptance();
+    payloads.snapshots[WORK].observation.collaboration.publication.id = 'publication-2';
+    const { queryClient } = await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    const card = screen.getByTestId('outcome-project-records');
+    expect(card.textContent).toContain('结果未知');
+    payloads.sourceStatus.history = [{
+      work_id: WORK, publication_id: 'publication-2', phase: 'confirmed', source_current: true,
+      confirmation: { completion_reference: { receipt_id: COMPLETION } },
+    }];
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ['team', 'outcome', 'demo', 'delivery.source.status'] });
+    });
+    await waitFor(() => expect(card.textContent).toContain('已更新到项目记录'));
+  });
+
+  it.each([null, 'previous-receipt'])('keeps a publication for %s separate from the selected completion', async (receipt) => {
+    const { payloads } = setupAcceptance();
+    payloads.sourceStatus.history = [{
+      work_id: WORK, publication_id: 'publication-1', phase: 'confirmed', source_current: true,
+      confirmation: { completion_reference: receipt && { receipt_id: receipt } },
+    }];
+    await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    expect(screen.getByTestId('outcome-project-records').textContent).toContain('结果未知');
+  });
+
+  it('reports a failed project record read without implying an update is pending', async () => {
+    setupAcceptance({ failOps: ['delivery.source.status'] });
+    await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    expect(screen.getByTestId('outcome-project-records').textContent).toContain('这部分暂时读取不到');
+    expect(screen.queryByText('等待更新项目记录')).toBeNull();
   });
 
   it('keeps current completion separate from the historical review being read', async () => {
@@ -705,6 +781,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     await waitFor(() => expect(calls.some(call => call.query?.op === 'completion.inspect')).toBe(true));
     for (const op of ['evidence.inspect', 'execution.inspect', 'claim.inspect', 'completion.inspect', 'delivery.integration.inspect', 'delivery.source.status']) expect(calls.some(call => call.query?.op === op)).toBe(true);
+    expect(screen.getByTestId('outcome-project-records').textContent).toContain('已更新到项目记录');
     for (const value of [EVIDENCE, EXECUTION, CLAIM, COMPLETION, INTEGRATION, CONTRACT]) expect(document.body.textContent).not.toContain(value);
     expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
   });

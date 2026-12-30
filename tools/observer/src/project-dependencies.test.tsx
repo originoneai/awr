@@ -870,6 +870,48 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     expect(projectOwnerNames(model, overview)(task)).toBe('沈晴');
   });
 
+  it.each(['zh-CN', 'en-US'] as const)('distinguishes the reporter from ownership and active work in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = makeRichModel();
+    const task = (id: string) => model.input.tasks.items!.find((item) => item.id === id)!;
+    task('T-104').agentName = 'Morgan';
+    Object.assign(task('T-103'), { agentActive: true, agentName: null, report: null });
+    task('T-106').agentName = 'Unconfirmed name';
+    task('T-105').agentName = 'member_private_42';
+    stubDepsFetch({ model: json(model) });
+    renderApp('/projects/demo?tab=deps&view=handoffs');
+    const handoffs = within(await screen.findByTestId('project-deps-handoffs'));
+    const table = (await handoffs.findByText('空状态检查')).closest('table')!;
+    const cells = (title: string) => within(table).getByText(title).closest('tr')!.cells;
+    const zh = language === 'zh-CN';
+    expect.soft(table.textContent).toContain(zh ? '汇报人' : 'Reported by');
+    expect(cells('空状态检查')[1].textContent).toBe('林悦');
+    expect(cells('空状态检查')[2].textContent).toBe('Morgan');
+    for (const title of ['订单页面联调', '业务验收']) {
+      expect.soft(cells(title)[2].textContent).toBe(zh ? '未确认' : 'Unknown');
+    }
+    expect(table.textContent).not.toMatch(/还没有交给 Agent|Not handed to an Agent|member_private_42|Unconfirmed name/);
+  });
+
+  it.each(['different viewer', 'incomparable model', 'stale model', 'failed model'])(
+    'withholds the cached reporter from the handoff table (%s)', async (reason) => {
+      const model = makeRichModel();
+      const overview = makeOverview();
+      model.input.tasks.items!.find((task) => task.id === 'T-104')!.agentName = 'Morgan';
+      if (reason === 'different viewer') overview.identity = { actor_id: 'reader', role: 'member', person_id: 'M-003' };
+      if (reason === 'incomparable model') model.ordering = 'incomparable';
+      if (reason === 'stale model') model.freshness.authoritative.status = 'stale';
+      if (reason === 'failed model') model.freshness.authoritative.status = 'failed';
+      stubDepsFetch({ model: json(model), overview: json(overview) });
+      renderApp('/projects/demo?tab=deps&view=handoffs');
+      const panel = await screen.findByTestId('project-deps-handoffs');
+      const row = (await within(panel).findByText('空状态检查')).closest('tr')!;
+      await waitFor(() => expect(row.cells[1].textContent).toBe(i18n.t('projectDependencies.detail.ownerUnknown')));
+      expect(row.cells[2].textContent).toBe('未确认');
+      expect(panel.textContent).not.toContain('Morgan');
+    },
+  );
+
   it.each(['zh-CN', 'en-US'] as const)('limits task owner names to the authorized handoff table row in %s', async (language) => {
     await i18n.changeLanguage(language);
     const model = makeRichModel();

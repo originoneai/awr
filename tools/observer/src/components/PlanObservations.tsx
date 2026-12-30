@@ -200,6 +200,10 @@ export function PlanningChanges({ project, stream }: { project: string; stream: 
                 <ul className="work-plan-obs-list">
                   {data.items.map((item) => {
                     const status = proposalStatus(item);
+                    const { counts } = item.current_diff;
+                    const comparison = (['added', 'changed', 'removed', 'unchanged'] as const)
+                      .filter((kind) => counts[kind] > 0)
+                      .map((kind) => t(`plan.changes.summary.${kind}`, { count: counts[kind] }));
                     const author = item.author.display_name && readsAsName(item.author.display_name)
                       ? item.author.display_name
                       : item.author.display_name
@@ -216,7 +220,7 @@ export function PlanningChanges({ project, stream }: { project: string; stream: 
                           </span>
                         </div>
                         <span className="work-plan-obs-meta">
-                          {`${author} · ${formatUnixMs(item.updated_at_unix_ms, i18n.language)}`}
+                          {author} · {t('plan.changes.updated', { time: formatUnixMs(item.updated_at_unix_ms, i18n.language) })}
                         </span>
                         {!item.baseline.matches_current && !item.activation.value && item.state !== 'rejected' ? (
                           <Alert type="info" showIcon title={t('plan.changes.planChanged')} />
@@ -246,9 +250,11 @@ export function PlanningChanges({ project, stream }: { project: string; stream: 
                             <span className="work-plan-obs-meta">{t('plan.changes.returnedNext')}</span>
                           </div>
                         ) : null}
-                        <span className="work-plan-obs-meta">
-                          {t('plan.changes.summary', item.current_diff.counts)}
-                        </span>
+                        {comparison.length > 0 ? (
+                          <span className="work-plan-obs-meta">
+                            {[t('plan.changes.compared'), ...comparison].join(' · ')}
+                          </span>
+                        ) : null}
                         {item.current_diff.items.map((change) => (
                           <div key={change.work_id} className="work-plan-obs-diff-work">
                             <div>

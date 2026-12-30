@@ -33,7 +33,7 @@ import type { ProjectListModel } from '../components/projects/project-list-model
 import { ObservationForbidden } from '../components/states';
 import { checkLabel, readableNarrative, workLabel } from '../core/observation';
 import { formatObservationValue, notProvided } from '../i18n/craft';
-import { deriveDeliveryFacts, humanApprovalForDecision } from '../lib/delivery';
+import { deriveDeliveryFacts, humanApprovalForDecision, projectRecordStatus } from '../lib/delivery';
 import { useProjectNavigation } from '../lib/project-navigation';
 import { projectPath } from '../lib/project-path';
 import { useMediaQuery } from '../lib/viewport';
@@ -221,9 +221,10 @@ export function ProjectAcceptance({ project }: { project: string }) {
   const integration = useQuery(outcomeQueryOptions(project, 'delivery.integration.inspect', {
     work_id: workId, request_id: integrationId ?? '',
   }, revoked, enabled && Boolean(integrationId)));
+  const publicationId = collaboration?.candidate?.current === false ? undefined : collaboration?.publication?.id;
   const source = useQuery(outcomeQueryOptions(project, 'delivery.source.status', {
     work_id: workId,
-  }, revoked, enabled && Boolean(collaboration?.source_state)));
+  }, revoked, enabled && Boolean(publicationId)));
 
   const derived = useMemo(() => {
     const snapshotsByKey = new Map<string, WorkSnapshotData | undefined>();
@@ -566,9 +567,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
       || selectedReviewState === 'rejected' || selectedReviewState === 'invalidated' ? selectedReviewState : 'unknown';
     const selectedReviewLabel = t(`outcomeReviews.states.${selectedReviewStatus}`);
     const acceptanceCriteria = snapshotData?.visible_contract?.acceptance ?? snapshotData?.published_contract?.acceptance;
-    const sourceData = source.data?.result.data;
-    const sourceUpdated = sourceData?.source_synchronized === true
-      && sourceData?.cursor_current === true && sourceData?.projection_current === true;
     const verificationRows = verification.map((entry, index) => ({
       key: index,
       check: checkLabel(at(entry, ['check']), { language, position: index + 1 }).text,
@@ -764,12 +762,11 @@ export function ProjectAcceptance({ project }: { project: string }) {
           </Card>
         ) : null}
 
-        {collaboration?.source_state ? (
+        {publicationId ? (
           <Card size="small" title={t('acceptance.projectRecords')} data-testid="outcome-project-records">
             <Space direction="vertical" size={8}>
               <Typography.Text>{source.isError ? t('acceptance.readFailed') : source.isPending ? t('common.loading')
-                : sourceUpdated ? t('acceptance.recordsUpdated') : sourceData?.source_synchronized === false
-                  ? t('acceptance.recordsPending') : t('acceptance.notObserved')}</Typography.Text>
+                : t(`acceptance.${projectRecordStatus(workId, publicationId, selectedCompletionId, source.data?.result.data)}`)}</Typography.Text>
               <Typography.Text type="secondary">{t('acceptance.recordsNote')}</Typography.Text>
             </Space>
           </Card>
@@ -784,10 +781,9 @@ export function ProjectAcceptance({ project }: { project: string }) {
         {claim.isError ? readError('acceptance-claim-error') : null}
         {completion.isError ? readError('acceptance-completion-error') : null}
         {integration.isError ? readError('acceptance-integration-error') : null}
-        {source.isError ? readError('acceptance-source-error') : null}
         {delivery.isError ? readError('acceptance-delivery-error') : null}
         {selectedSnapshot?.isError ? readError('acceptance-snapshot-error') : null}
-        {acceptanceLoading || (enabled && ((Boolean(evidenceId) && evidence.isPending) || (Boolean(executionId) && execution.isPending) || (Boolean(claimId) && claim.isPending) || (Boolean(collaboration?.source_state) && source.isPending))) ? loadingText : null}
+        {acceptanceLoading || (enabled && ((Boolean(evidenceId) && evidence.isPending) || (Boolean(executionId) && execution.isPending) || (Boolean(claimId) && claim.isPending) || (Boolean(publicationId) && source.isPending))) ? loadingText : null}
         {!acceptanceLoading && !acceptanceUnknown && !selectedRound && !selectedCompletionId ? emptyText : null}
       </section>
     );

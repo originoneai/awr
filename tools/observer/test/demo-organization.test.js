@@ -351,6 +351,24 @@ test('review summaries and details share the simulated identity across current a
   }
 });
 
+test('demo project records match the publication selected in each work snapshot', async () => {
+  const { read } = bridgeForTest();
+  for (const work of fixture.tasks.filter((item) => item.delivery)) {
+    const inspect = (op) => read(work.project_id, { op, work_id: work.work_id, workstream_id: work.workstream_id });
+    const { collaboration, runtime } = (await inspect('work.snapshot')).result.data.observation;
+    const status = (await inspect('delivery.source.status')).result.data;
+    assert.equal(status.acceptance_ready, false);
+    assert.equal(status.source_synchronized, Boolean(collaboration.publication));
+    assert.equal(collaboration.source_state.source_synchronized, status.source_synchronized);
+    assert.deepEqual(status.history, collaboration.publication ? [{
+      work_id: work.work_id, publication_id: collaboration.publication.id, phase: 'confirmed', source_current: true,
+      confirmation: {
+        completion_reference: runtime?.selected_completion_id ? { receipt_id: runtime.selected_completion_id } : null,
+      },
+    }] : []);
+  }
+});
+
 test('every exposed read operation answers through the real bridge validation path', async () => {
   const { read } = bridgeForTest();
   const review = await read('P-001', { op: 'review.inspect', work_id: 'T-101', review_round_id: 'round-t-101-2' });

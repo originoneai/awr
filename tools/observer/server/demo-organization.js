@@ -1197,10 +1197,10 @@ function createDemoOrganization({ variant = 'full',
         basis: 'current_physical_source', cursor_current: true, history_truncated: false,
         metadata_revision: '1', observation: 'observed', pending_publication_id: null,
         projection_current: true, query_started_at_unix_ms: data.now_unix_ms,
-        source_fingerprint: `sha256:${sha256(`source:${work.work_id}`)}`, source_synchronized: true,
+        source_fingerprint: `sha256:${sha256(`source:${work.work_id}`)}`, source_synchronized: Boolean(integrationId),
         query: { protocol_version: 1, op: 'delivery.source.status', work_id: work.work_id },
       } : null,
-      source_synchronized: true,
+      source_synchronized: Boolean(integrationId),
       verification: work.delivery?.checks.map((check, index) => ({
         check: check.check, outcome: check.outcome, run_id: `check-${work.work_id.toLowerCase()}-${index + 1}`,
       })) ?? [],
@@ -2278,19 +2278,26 @@ function createDemoOrganization({ variant = 'full',
       }
       case 'delivery.source.status': {
         const work = task(query.work_id, projectId);
+        const round = latestRound(work);
+        const publication = work.integrated && round ? {
+          work_id: work.work_id, publication_id: `publication-${round.round_id}`, phase: 'confirmed', source_current: true,
+          confirmation: {
+            completion_reference: statusOf(work) === 'verified' ? { receipt_id: `completion-${round.round_id}` } : null,
+          },
+        } : null;
         return reply(projectId, query, {
           work_id: work.work_id,
           source_observation: 'observed',
-          source_synchronized: true,
+          source_synchronized: Boolean(publication),
           cursor_current: true,
           projection_current: true,
-          history: [],
+          history: publication ? [publication] : [],
           history_truncated: false,
           metadata_revision: '1',
           pending_publication_id: null,
           source_fingerprint: `sha256:${sha256(`source:${work.work_id}`)}`,
           confirmed_fingerprint: `sha256:${sha256(`source:${work.work_id}`)}`,
-          acceptance_ready: statusOf(work) === 'verified',
+          acceptance_ready: false,
           execution_authorized: false,
         });
       }

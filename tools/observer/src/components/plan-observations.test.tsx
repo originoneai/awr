@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
+import { formatUnixMs } from '../lib/format';
 import { createAppQueryClient } from '../lib/queries';
 import { RevocationProvider } from '../lib/revocation';
 import { PlanningChanges, SourceReadiness } from './PlanObservations';
@@ -74,7 +75,10 @@ describe('plan observation product views', () => {
     await screen.findByText('Clarify sign-in requirements');
     await screen.findByText(language === 'zh-CN' ? '所需资料已齐备' : 'Required documents are ready');
     expect(screen.getByTestId('plan-materials').textContent).toContain(language === 'zh-CN' ? '项目目标' : 'Project goals');
-    expect(screen.getByTestId('plan-changes').textContent).toContain('Password and passkey sign-in');
+    const changes = screen.getByTestId('plan-changes');
+    expect(changes.textContent).toContain(language === 'zh-CN' ? '与当前计划相比' : 'Compared with the current plan');
+    expect(changes.textContent).toContain(language === 'zh-CN' ? '当前计划 · Password sign-in' : 'Current plan · Password sign-in');
+    expect(changes.textContent).toContain(language === 'zh-CN' ? '本方案 · Password and passkey sign-in' : 'Proposal · Password and passkey sign-in');
     expect(screen.getByTestId('plan-changes').textContent).toContain(language === 'zh-CN' ? '等待生效' : 'Waiting to take effect');
     expect(container.textContent).not.toMatch(new RegExp(`${INTERNAL}|${DIGEST}|scope_paths|source_snapshot_id|/private/implementation|技术细节|Technical details`));
     expect(container.querySelector('details, pre, code, [data-testid="technical-details"]')).toBeNull();
@@ -103,6 +107,29 @@ describe('plan observation product views', () => {
     await panel.findByText('可以使用');
     const reads = calls.filter((c) => (c.query as Record<string, unknown>).op === 'sources.inspect');
     expect((reads.at(-1)?.query as Record<string, unknown>).cursor).toBeUndefined();
+  });
+
+  it.each(['zh-CN', 'en-US'])('compares applied work to the current plan and labels the proposal update in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const updated = AT - 60_000;
+    const applied = candidate({
+      baseline: { matches_current: false }, updated_at_unix_ms: updated,
+      publication: recorded({ source_writeback_pending: false, at_unix_ms: updated }),
+      activation: recorded({ activated_snapshot_id: INTERNAL, matches_current_snapshot: true }),
+      current_diff: {
+        counts: { added: 0, removed: 0, changed: 0, unchanged: 1 },
+        items: [{ work_id: INTERNAL, title: 'Connect the order form', kind: 'unchanged' }],
+      },
+    });
+    mount((q) => response(q.op === 'sources.inspect' ? documents() : {
+      items: [applied], total: 1, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    const row = (await screen.findByText('Connect the order form')).closest('li')!;
+    const zh = language === 'zh-CN';
+    expect(row.textContent).toContain(zh ? '已生效' : 'In effect');
+    expect.soft(row.textContent).toContain(zh ? '与当前计划一致' : 'Matches the current plan');
+    expect.soft(row.textContent).toContain((zh ? '方案更新于 ' : 'Proposal updated ') + formatUnixMs(updated, language));
+    expect(row.textContent).not.toMatch(/新增 0|未变化|0 added|No change/);
   });
 
   it('keeps applied, previously applied, approved and unreviewed changes distinct', async () => {
@@ -260,8 +287,8 @@ describe('plan observation product views', () => {
     const panel = within(screen.getByTestId('plan-changes'));
     await panel.findByText(language === 'zh-CN' ? '上游成果的复核要求' : 'Upstream result review requirements');
     expect(panel.getByText(language === 'zh-CN' ? '工作结束时的确认要求' : 'End-of-work confirmation requirements')).toBeTruthy();
-    expect(panel.getByText(language === 'zh-CN' ? '调整为：授权到期后，仍可核对原次执行已停止的结果' : 'Proposed: The original execution can be confirmed as stopped after its access expires')).toBeTruthy();
-    expect(panel.getByText(language === 'zh-CN' ? '原先：需要访问权限' : 'Previously: Access restricted')).toBeTruthy();
+    expect(panel.getByText(language === 'zh-CN' ? '本方案 · 授权到期后，仍可核对原次执行已停止的结果' : 'Proposal · The original execution can be confirmed as stopped after its access expires')).toBeTruthy();
+    expect(panel.getByText(language === 'zh-CN' ? '当前计划 · 需要访问权限' : 'Current plan · Access restricted')).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/dependency_acceptance|execution_settlement|workspace_id|independent_workspace|permission_restricted|agent_reviewed_caller_asserted_reconciled/);
     expect(document.body.textContent).not.toContain(INTERNAL);
   });
@@ -290,8 +317,8 @@ describe('plan observation product views', () => {
     }));
     await screen.findByText(language === 'zh-CN' ? '本次工作改用另一个工作区' : 'A different workspace is assigned to this work');
     const panel = screen.getByTestId('plan-changes');
-    expect(panel.textContent).toContain(language === 'zh-CN' ? '原先：上游成果须由另一位成员独立复核' : 'Previously: Upstream results require independent review by another member');
-    expect(panel.textContent).toContain(language === 'zh-CN' ? '调整为：上游成果须由另一名协作 Agent 复核' : 'Proposed: Use upstream results reviewed by another collaborating Agent');
+    expect(panel.textContent).toContain(language === 'zh-CN' ? '当前计划 · 上游成果须由另一位成员独立复核' : 'Current plan · Upstream results require independent review by another member');
+    expect(panel.textContent).toContain(language === 'zh-CN' ? '本方案 · 上游成果须由另一名协作 Agent 复核' : 'Proposal · Use upstream results reviewed by another collaborating Agent');
     expect(panel.textContent).not.toMatch(/opaque-replacement|workspace_id|cross_workstream|review_assurance|version_policy|simulated_member_independent|independent_workspace_v1/);
     expect(panel.textContent).not.toContain(INTERNAL);
     expect(panel.querySelector('details, pre, code')).toBeNull();
