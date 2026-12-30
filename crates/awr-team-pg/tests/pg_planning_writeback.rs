@@ -402,6 +402,113 @@ async fn reviewed_workspace_contracts_roundtrip_reload_retain_and_replace_to_wor
 #[tokio::test]
 #[expect(
     clippy::await_holding_lock,
+    reason = "The shared PostgreSQL fixture stays isolated through activation."
+)]
+async fn advertised_independent_plan_approval_preserves_simulated_task_review() {
+    use awr_team::ExecutionSettlementPolicy;
+    use serde_json::json;
+
+    let (_guard, admin, db, store) = store_and_roles().await;
+    // Both clients normally belong to the author. Give the second member their
+    // own client and read access to the workstream covered by this plan.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.credentials SET actor_id='reviewer' WHERE id='reader-b';
+             UPDATE awr_team.project_memberships SET role='maintainer', membership_version=membership_version+1
+             WHERE actor_id='reviewer';
+             INSERT INTO awr_team.workstream_grants
+                (tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read)
+             SELECT tenant_id,project_id,'reviewer','cli-b',workstream_id,authority_version,true
+             FROM awr_team.workstream_grants WHERE client_id='cli-a';",
+        )
+        .await
+        .unwrap();
+    let capabilities = SourceStore::planning_capabilities();
+    let policy = &capabilities["independent_approval"]["self_approve_policy"];
+    assert_eq!(
+        policy,
+        &json!({"allow_self_approve_ordinary":false, "delivery_completion_policy":"independent_review"})
+    );
+    let task_policy = ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
+    let key = "WORKSPACE-REVIEW";
+    let created = store
+        .create_planning_candidate(
+            TENANT,
+            PROJECT,
+            A,
+            &DraftCandidateCreate {
+                changes: vec![DraftChange {
+                    op: DraftOpKind::CreateTask,
+                    before: None,
+                    after: workspace_task(key, task_policy),
+                }],
+                suggestion_ids: vec![],
+                allowed_spec_roots: vec!["specs".into()],
+                project_goal_keys: vec!["delivery".into()],
+                self_approve_policy: Some(serde_json::from_value(policy.clone()).unwrap()),
+                author_person_id: None,
+                predetermined_candidate_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(&created["self_approve_policy"], policy);
+    let id = created["candidate_id"].as_str().unwrap();
+    let digest = created["candidate_digest"].as_str().unwrap();
+    assert!(matches!(
+        store
+            .approve_planning_candidate(TENANT, PROJECT, A, id, digest, None)
+            .await,
+        Err(PgError::Forbidden)
+    ));
+    let reviewer = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let preview = reviewer
+        .preview_planning_candidate(TENANT, PROJECT, B, id)
+        .await
+        .unwrap();
+    assert_eq!(preview["state"], "drafting");
+    assert_eq!(&preview["self_approve_policy"], policy);
+    assert_eq!(preview["diff"]["candidate_digest"], digest);
+    assert!(
+        preview["diff"]["field_diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field["field"] == "completion_policy" && field["after"] == task_policy)
+    );
+    let approved = reviewer
+        .approve_planning_candidate(TENANT, PROJECT, B, id, digest, None)
+        .await
+        .unwrap();
+    assert_eq!(approved["self_approved"], false);
+    assert_eq!(approved["candidate_digest"], digest);
+    assert_eq!(approved["draft_revision"], preview["draft_revision"]);
+    assert_eq!(approved["delivery_completion_policy"], "independent_review");
+
+    let published = store
+        .publish_planning_candidate(TENANT, PROJECT, A, id, digest)
+        .await
+        .unwrap();
+    let tmp = tempfile_ledger();
+    let receipt = published["receipt_id"].as_str().unwrap().to_owned();
+    store
+        .activate_planning_writeback(
+            TENANT,
+            PROJECT,
+            A,
+            &workspace_activation(&tmp, receipt, "independent-plan-approval"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        activated_contract(&admin, key).await.completion_policy,
+        task_policy
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
     reason = "The guard serializes the shared PostgreSQL fixture for this entire async test."
 )]
 async fn independent_review_transition_to_simulated_members_survives_source_activation() {

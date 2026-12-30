@@ -388,6 +388,15 @@ pub struct OrdinaryPlanningSelfApprovePolicy {
 }
 
 impl OrdinaryPlanningSelfApprovePolicy {
+    /// A request for a different member to approve this plan. Each task
+    /// retains its own completion policy.
+    pub fn independent_approval() -> Self {
+        Self {
+            allow_self_approve_ordinary: false,
+            ..Self::ordinary_default()
+        }
+    }
+
     pub fn ordinary_default() -> Self {
         Self {
             allow_self_approve_ordinary: true,
