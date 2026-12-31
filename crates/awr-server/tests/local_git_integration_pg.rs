@@ -1341,30 +1341,57 @@ async fn unconfigured_principal_and_public_receipt_cannot_invoke_git() {
 }
 
 #[cfg(unix)]
+#[path = "fixtures/executable.rs"]
+mod executable;
+
+#[cfg(unix)]
+fn install_git_wrapper(repo: &mut git::GitFixture, name: &str, fault: &str) {
+    let path = repo.root.join(name);
+    let real = repo
+        .config
+        .git_executable
+        .to_str()
+        .unwrap()
+        .replace('\'', "'\\''");
+    // Fixture commands use -C. Never match a fault against a repository path.
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+git='{real}'
+if [ "$1" = "-C" ]; then exec "$git" "$@"; fi
+root=${{0%/*}}
+{fault}
+exec "$git" "$@"
+"#
+    );
+    executable::write_executable(&path, &script);
+    repo.config.git_executable = path;
+}
+
+#[cfg(unix)]
 fn delayed_git(repo: &mut git::GitFixture, apply_first: bool) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    fn quote(path: &std::path::Path) -> String {
-        format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
-    }
-    let real = quote(&repo.config.git_executable);
     let marker = repo.root.join("command-launches");
-    let command = if apply_first {
-        format!("{real} \"$@\"\n")
-    } else {
-        String::new()
-    };
+    let command = if apply_first { r#""$git" "$@""# } else { ":" };
     // Stall only the write past the normal deadline. Read-only probes keep their full budget.
-    let wrapper = repo.root.join("fixed-test-git");
-    std::fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x >> {}\n{command}exec sleep 10;; esac\nexec {real} \"$@\"\n", quote(&marker))).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    repo.config.git_executable = wrapper;
+    install_git_wrapper(
+        repo,
+        "fixed-test-git",
+        &format!(
+            r#"case "$*" in
+    *' update-ref --no-deref refs/heads/main '*)
+        printf x >> "$root/command-launches"
+        {command}
+        exec sleep 10 ;;
+esac"#
+        ),
+    );
+    assert!(!marker.exists());
     marker
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn target_race_after_preflight_is_rejected_by_actual_git_compare_and_swap() {
-    use std::os::unix::fs::PermissionsExt;
     let mut repo = git::GitFixture::integration(false);
     repo.git(&["checkout", "--detach", &repo.base]);
     repo.commit("concurrent.txt", b"Concurrent delivery");
@@ -1374,18 +1401,18 @@ async fn target_race_after_preflight_is_rejected_by_actual_git_compare_and_swap(
         repo.config.repository.to_str().unwrap(),
         "HEAD:refs/heads/other",
     ]);
-    let real = format!(
-        "'{}'",
-        repo.config
-            .git_executable
-            .to_str()
-            .unwrap()
-            .replace('\'', "'\\''")
+    let base = repo.base.clone();
+    install_git_wrapper(
+        &mut repo,
+        "fixed-racing-git",
+        &format!(
+            r#"case "$*" in
+    *' update-ref --no-deref refs/heads/main '*)
+        "$git" --git-dir=. update-ref --no-deref refs/heads/main {other} {base} ;;
+esac"#
+        ),
     );
-    let wrapper = repo.root.join("fixed-racing-git");
-    std::fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\n{real} --git-dir=. update-ref --no-deref refs/heads/main {other} {} || exit 1;; esac\nexec {real} \"$@\"\n", repo.base)).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    repo.config.git_executable = wrapper;
+    assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), repo.base);
     let candidate = repo.integration_candidate();
     let (repo, f, integrator) = setup_local(repo, candidate).await;
     let (id, lease) = ready(&f).await;
@@ -1445,6 +1472,139 @@ async fn timeout_after_real_effect_and_restart_recovers_by_query_without_another
     assert_eq!(receipt["integration"]["data"]["state"], "confirmed");
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
     assert_eq!(f.guards().await, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missed_target_read_recovers_by_polling_the_original_integration() {
+    recover_after_missed_target_read(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lost_write_ack_and_target_read_recover_after_reconstruction_without_redispatch() {
+    recover_after_missed_target_read(true).await;
+}
+
+#[cfg(unix)]
+async fn recover_after_missed_target_read(lose_ack: bool) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut repo = git::GitFixture::integration(false);
+    repo.bare(&["config", "core.logAllRefUpdates", "true"]);
+    let gate = repo.root.join("gate");
+    let path = std::ffi::CString::new(gate.as_os_str().as_bytes()).unwrap();
+    // SAFETY: The fixture owns this fresh, NUL-terminated pathname.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    // Block the response on a FIFO with no writer until the normal deadline.
+    // Only a successful compare-and-swap arms the fault. Preflight reads the real base.
+    install_git_wrapper(
+        &mut repo,
+        "withhold-result",
+        &format!(
+            r#"lose_ack={lose_ack}
+case "$*" in
+    *' update-ref --no-deref refs/heads/main '*)
+        printf '%s\n' "$*" >> "$root/launches"
+        "$git" "$@"
+        : > "$root/moved"
+        if "$lose_ack"; then read -r result < "$root/gate"; fi
+        exit 0 ;;
+    *' show-ref --verify --hash refs/heads/main')
+        if [ -f "$root/moved" ] && [ ! -f "$root/released" ] &&
+            {{ "$lose_ack" || [ ! -f "$root/held" ]; }}; then
+            "$git" "$@" >> "$root/held"
+            read -r result < "$root/gate"
+        fi ;;
+esac"#
+        ),
+    );
+    assert!(!repo.root.join("launches").exists());
+    let mut f = source_review(&repo, true).await;
+    let mut integrator = open(&repo).await;
+    let (id, lease) = ready(&f).await;
+    let first = integrator
+        .execute(&f.store, WORKER, f.dispatch_request("effect", &id, &lease))
+        .await
+        .unwrap();
+    assert_eq!(first.report.integration_id, id);
+    assert!(first.report.attempt_recorded);
+    assert_eq!(first.report.outcome, IntegrationOutcome::Unknown);
+    assert_eq!(first.report.diagnostic, Some(LocalGitError::TimedOut));
+    assert!(first.report.observation.is_none());
+    assert!(matches!(
+        (lose_ack, &first.report.command_outcome),
+        (false, Some(LocalGitAttemptOutcome::Exited { code: 0 }))
+            | (
+                true,
+                Some(LocalGitAttemptOutcome::Uncertain {
+                    diagnostic: LocalGitError::TimedOut
+                })
+            )
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join("held")).unwrap(),
+        format!("{}\n", repo.source)
+    );
+    assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), repo.source);
+    assert_eq!(f.guards().await, 1);
+    if lose_ack {
+        drop(integrator);
+        f.store = DeliverySyncStore::from_config(f.config.clone());
+        integrator = open(&repo).await;
+        std::fs::write(repo.root.join("released"), b"").unwrap();
+    }
+
+    let recovery = integrator
+        .reconcile_original_current(&f.store, WORKER, &id)
+        .await
+        .unwrap();
+    let data = &recovery["integration"]["data"];
+    assert_eq!(data["integration_id"], id);
+    assert_eq!(data["candidate_digest"], first.report.candidate_digest);
+    assert_eq!(data["state"], "confirmed");
+    assert_eq!(data["current"], true);
+    assert_eq!(data["guard_released"], true);
+    assert_eq!(f.guards().await, 0);
+    let terminal = integrator
+        .reconcile_original_current(&f.store, WORKER, &id)
+        .await
+        .unwrap();
+    assert_eq!(terminal["terminal"], true);
+    assert_eq!(terminal["unchanged"], true);
+    assert_eq!(terminal["integration"]["state"], "confirmed");
+    let proof = &terminal["integration"]["confirmation"];
+    assert_eq!(proof["fact_id"], data["fact_id"]);
+    let envelope: DeliveryEnvelope = serde_json::from_value(proof["envelope"].clone()).unwrap();
+    let DeliveryRecord::IntegrationObservation(record) = envelope.record else {
+        panic!("expected integration observation");
+    };
+    assert_eq!(record.request_id.unwrap().as_str(), id);
+    assert_eq!(record.result_revision.unwrap().value, repo.source);
+    let hash = record.provenance.reference.rsplit(':').next().unwrap();
+    let fresh: LocalGitIntegrationReport =
+        serde_json::from_slice(&integrator.report_bytes(hash).unwrap()).unwrap();
+    assert_eq!(fresh.outcome, IntegrationOutcome::Applied);
+    assert_eq!(fresh.integration_id, id);
+    assert_eq!(fresh.request_digest, first.report.request_digest);
+    assert!(fresh.attempt_recorded);
+    assert_eq!(
+        json!(fresh.command_outcome),
+        json!(first.report.command_outcome)
+    );
+    assert_eq!(fresh.inspection_id, proof["inspection_id"]);
+    assert_ne!(fresh.inspection_id, first.report.inspection_id);
+    let launches = std::fs::read_to_string(repo.root.join("launches")).unwrap();
+    assert_eq!(launches.lines().count(), 1);
+    assert!(launches.trim_end().ends_with(&format!(
+        " update-ref --no-deref refs/heads/main {} {}",
+        repo.source, repo.base
+    )));
+    assert_eq!(
+        repo.bare(&["reflog", "show", "--format=%H", "refs/heads/main"]),
+        repo.source
+    );
+    no_completion(&f).await;
 }
 
 #[cfg(unix)]
