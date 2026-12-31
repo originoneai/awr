@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible, isolated host upgrade/rollback drill. Never targets a real user project."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -24,21 +25,43 @@ def native(program, root, *args, success=True):
     return json.loads(p.stdout)
 
 
+def read_database(path):
+    return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
+
+
 def db_rows(root):
-    with sqlite3.connect(f"{(root / '.awr/state.db').as_uri()}?mode=ro", uri=True) as db:
+    with read_database(root / ".awr/state.db") as db:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         tables = ["projects", "sources", "work_items", "sessions", "claims", "events", "checkpoints", "evidence", "artifacts"]
         return {t: db.execute(f'SELECT * FROM "{t}" ORDER BY id').fetchall() for t in tables}
 
 
+SIDECARS = ("state.db-wal", "state.db-shm", "state.db-journal")
+
+
+def snapshot_files(directory):
+    runtime = directory / "runtime"
+    for name in SIDECARS:
+        path = runtime / name
+        if path.exists() or path.is_symlink():
+            raise AssertionError("sealed snapshot must not depend on SQLite sidecars")
+    return {str(p.relative_to(directory)): digest(p) for p in sorted(directory.rglob("*"))
+            if p.is_file() and p != directory / "snapshot.json"}
+
+
 def snapshot(root, program, out):
     """The fixture is quiescent. Retain all runtime files, but use SQLite's backup API for the database."""
     out.mkdir()
-    shutil.copytree(root / ".awr", out / "runtime", ignore=shutil.ignore_patterns("state.db", "state.db-wal", "state.db-shm"))
-    with sqlite3.connect(f"{(root / '.awr/state.db').as_uri()}?mode=ro", uri=True) as source:
-        with sqlite3.connect(out / "runtime/state.db") as target:
+    runtime = root / ".awr"
+    shutil.copytree(runtime, out / "runtime",
+                    ignore=lambda path, _: ("state.db", *SIDECARS) if Path(path) == runtime else ())
+    with read_database(runtime / "state.db") as source:
+        with closing(sqlite3.connect(out / "runtime/state.db")) as target:
             source.backup(target)
+            # Only the backup should become standalone. Never discard a live source WAL.
+            if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise AssertionError("could not seal a standalone database")
             assert target.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             assert target.execute("PRAGMA foreign_key_check").fetchall() == []
             schema = target.execute("PRAGMA user_version").fetchone()[0]
@@ -47,7 +70,7 @@ def snapshot(root, program, out):
         shutil.copy2(root / name, out / "sources" / name)
     (out / "bin").mkdir()
     shutil.copy2(program, out / "bin" / program.name)
-    files = {str(p.relative_to(out)): digest(p) for p in sorted(out.rglob("*")) if p.is_file()}
+    files = snapshot_files(out)
     manifest = dict(version=1, root=str(root), schema=schema, program=str(Path("bin") / program.name), files=files)
     (out / "snapshot.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
@@ -55,7 +78,11 @@ def snapshot(root, program, out):
 
 def verify_snapshot(directory):
     m = json.loads((directory / "snapshot.json").read_text())
-    assert all(digest(directory / path) == sha for path, sha in m["files"].items()), "snapshot integrity mismatch"
+    required = {str(Path("runtime") / name) for name in ("state.db", "project.toml")}
+    required.update(str(Path("sources") / name) for name in ("work.yaml", "GOAL.md"))
+    required.add(m["program"])
+    if not required.issubset(m["files"]) or snapshot_files(directory) != m["files"]:
+        raise AssertionError("snapshot integrity mismatch")
     return m
 
 
@@ -105,9 +132,9 @@ def drill(old, new, out):
     after = db_rows(root)
     for table in ("sessions", "claims", "events", "checkpoints", "evidence", "artifacts"):
         assert set(before[table]).issubset(set(after[table])), f"lost runtime history: {table}"
-    with sqlite3.connect(root / ".awr/state.db") as db:
+    with read_database(root / ".awr/state.db") as db:
         ids_after = {t: db.execute(f'SELECT id FROM "{t}" ORDER BY id').fetchall() for t in ("projects", "sources", "work_items")}
-    with sqlite3.connect(baseline / "runtime/state.db") as db:
+    with read_database(baseline / "runtime/state.db") as db:
         ids_before = {t: db.execute(f'SELECT id FROM "{t}" ORDER BY id').fetchall() for t in ids_after}
     assert ids_before == ids_after, "upgrade changed project, source or task identity"
     assert digest(root / "legacy-app.json") == legacy
@@ -141,10 +168,12 @@ def drill(old, new, out):
     seed(new, other)
     a = native(restored_program, root, "work", "show", "W")
     b = native(new, other, "work", "show", "W")
-    with sqlite3.connect(root / ".awr/state.db") as db_a, sqlite3.connect(other / ".awr/state.db") as db_b:
+    with read_database(root / ".awr/state.db") as db_a, read_database(other / ".awr/state.db") as db_b:
         assert db_a.execute("SELECT id FROM projects").fetchone() != db_b.execute("SELECT id FROM projects").fetchone()
     assert a["work"]["id"] != b["work"]["id"]
     assert digest(other / "legacy-app.json") == legacy
+    verify_snapshot(baseline)
+    verify_snapshot(out / "upgraded")
     report = dict(version=1, passed=True, old_program_sha256=digest(old), new_program_sha256=digest(new),
                   old_schema=old_manifest["schema"], new_schema=new_caps["database"]["schema_version"],
                   startup_environment="empty_environment_absolute_native_executable", table_counts_before={k: len(v) for k, v in before.items()},
