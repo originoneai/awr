@@ -3,6 +3,8 @@
 mod common;
 #[path = "../../awr-team-pg/tests/fixtures/workstream_access.rs"]
 mod fixture;
+#[path = "../../awr-team-pg/tests/fixtures/review_actors.rs"]
+mod review_actors;
 use awr_server::service::{ProjectBinding, ServiceConfig};
 use awr_team_pg::WorkstreamReadStore;
 use fixture::*;
@@ -1707,6 +1709,144 @@ async fn discovered_review_and_evidence_selectors_reach_scoped_records() {
 }
 
 #[tokio::test]
+async fn independent_reviewer_can_read_the_submitted_bytes_and_correct_a_refused_finding() {
+    let (_guard, admin, _, store) = setup().await;
+    review_actors::seed_review_actors(&admin).await;
+    let server = start(store).await;
+    let author = connect(&server, "one", A).await.unwrap();
+    let reviewer = connect(&server, "one", review_actors::REVIEWER_TOKEN)
+        .await
+        .unwrap();
+    let report = "Offline changes are lost after reconnecting.";
+    let evidence = call(
+        &author,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&author).await,
+            "offline-evidence",
+            "evidence.submit",
+            json!({"session_id":"session-a","expected_session_version":"1",
+            "payload":{"passed":true},"artifact_text":report,"dirty_tree":false}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    let opened = call(
+        &author,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&author).await,
+            "offline-open",
+            "review.open",
+            json!({"session_id":"session-a","expected_session_version":"1",
+            "evidence_id": evidence["receipt"]["data"]["evidence_id"]}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    let round = &opened["receipt"]["data"]["round_id"];
+    let inspect =
+        json!({"protocol_version":1,"op":"review.inspect","work_id":"a","review_round_id":round});
+    let view = call(&reviewer, "awr_team_query", inspect.clone(), false).await;
+    let read = &view["data"]["review"]["submission"]["artifacts"][0]["query"];
+    assert_eq!(
+        read["expected_sha256"],
+        evidence["receipt"]["data"]["artifact_digest"]
+    );
+    assert_eq!(
+        call(&reviewer, "awr_team_query", read.clone(), false).await["data"]["text"],
+        report
+    );
+
+    let prepared = prepared(&reviewer).await;
+    let mut args = json!({"session_id":"session-reviewer","expected_session_version":"1",
+        "round_id":round,"decision":"reject","reason":"Reconnect loses unsaved changes.",
+        "findings":[{"finding_key":"lost-edit","summary":"An offline change disappeared.",
+            "criterion":"private-incorrect-reference",
+            "counterexample":{"given":"an offline edit","when":"reconnecting","then":"the edit disappears"}}]});
+    let decision =
+        |id, args| serde_json::to_value(command(&prepared, id, "review.decide", args)).unwrap();
+    let before = command_state(&admin).await;
+    let denied = call(
+        &reviewer,
+        "awr_team_command",
+        decision("wrong-entry", args.clone()),
+        true,
+    )
+    .await;
+    assert_eq!(denied["invalid_field"], "/args/findings/0/criterion");
+    assert_eq!(denied["request_reserved"], false);
+    assert!(!denied.to_string().contains("private-incorrect-reference"));
+    assert_eq!(command_state(&admin).await, before);
+
+    args["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("criterion");
+    args["findings"][0]["criterion_ref"] =
+        prepared["data"]["finding_references"]["acceptance"][0].clone();
+    let corrected = decision("current-entry", args);
+    let returned = call(&reviewer, "awr_team_command", corrected.clone(), false).await;
+    assert_eq!(returned["receipt"]["data"]["state"], "rejected");
+    let after = command_state(&admin).await;
+    assert_eq!(
+        after["operations"].as_i64().unwrap(),
+        before["operations"].as_i64().unwrap() + 1
+    );
+    reviewer.cancel().await.unwrap();
+    let resumed = connect(&server, "one", review_actors::REVIEWER_TOKEN)
+        .await
+        .unwrap();
+    let replay = call(&resumed, "awr_team_command", corrected, false).await;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["receipt"], returned["receipt"]);
+    assert_eq!(command_state(&admin).await, after);
+    let updated = call(&author, "awr_team_query", inspect.clone(), false).await;
+    let name = |value: &Value| {
+        value["data"]["review"]["decisions"][0]
+            .get("reviewer_display_name")
+            .cloned()
+    };
+    // Reading one work is insufficient for the optional person name.
+    assert_eq!(name(&updated), None);
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.workstream_grants(
+        tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read)
+        SELECT tenant_id,project_id,actor_id,'cli-a',workstream_id,authority_version,can_read
+        FROM awr_team.workstream_grants WHERE client_id='cli-b'",
+        )
+        .await
+        .unwrap();
+    let named = call(&author, "awr_team_query", inspect.clone(), false).await;
+    assert_eq!(name(&named), Some(json!("Reviewer")));
+    let mut tight = inspect.clone();
+    tight["max_context_bytes"] = json!(serde_json::to_vec(&updated["data"]).unwrap().len());
+    let limited = call(&author, "awr_team_query", tight, false).await;
+    assert_eq!(name(&limited), None);
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET can_read=false,grant_version=grant_version+1
+        WHERE client_id='cli-a' AND workstream_id IN
+        (SELECT workstream_id FROM awr_team.workstream_grants WHERE client_id='cli-b')",
+        )
+        .await
+        .unwrap();
+    let restricted = call(&author, "awr_team_query", inspect, false).await;
+    assert_eq!(name(&restricted), None);
+    let recorded = &updated["data"]["review"]["findings"]["findings"];
+    assert_eq!(recorded.as_array().unwrap().len(), 1);
+    assert_eq!(
+        recorded[0]["criterion"],
+        prepared["data"]["published_contract"]["acceptance"][0]
+    );
+    resumed.cancel().await.unwrap();
+    author.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn claim_and_review_inspection_missing_scope_have_http_mcp_parity() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
@@ -2174,6 +2314,18 @@ async fn review_completion_fields_are_flat_discoverable_and_event_id_is_not_an_a
                 assert_eq!(field["minLength"], 1, "{op}");
                 assert_eq!(field["maxLength"], 128, "{op}");
             }
+        }
+        if matches!(op, "review.accept" | "review.return" | "review.decide") {
+            let item = &args["properties"]["findings"]["items"];
+            assert_eq!(
+                item["properties"]["criterion_ref"]["pattern"],
+                "^a-[0-9a-f]{16}$"
+            );
+            assert_eq!(
+                item["properties"]["rule_ref"]["pattern"],
+                "^r-[0-9a-f]{16}$"
+            );
+            assert_eq!(item["not"]["anyOf"].as_array().unwrap().len(), 2);
         }
         if op == "review.decide" {
             assert_eq!(

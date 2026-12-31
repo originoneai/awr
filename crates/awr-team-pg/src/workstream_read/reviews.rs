@@ -2,6 +2,59 @@
 use super::*;
 use crate::workstream_command::reviews::{REVIEW_EVIDENCE_SCOPE_UNAVAILABLE, review_decision_role};
 
+/// Resolve a name only for the recorded person, under the same access check as activity.
+/// A directory entry for a new owner of the agent must never rename an older decision.
+pub(super) async fn add_decision_names(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    reader: &ReaderAuthority,
+    data: &mut Value,
+    budget: usize,
+) -> PgResult<()> {
+    let Some(decisions) = data["review"]["decisions"].as_array_mut() else {
+        return Ok(());
+    };
+    let actors: Vec<_> = decisions
+        .iter()
+        .filter(|d| d["reviewer_person_id"].is_string())
+        .filter_map(|d| d["reviewer_actor_id"].as_str().map(str::to_owned))
+        .collect();
+    if actors.is_empty() {
+        return Ok(());
+    }
+    let mut gate = reader.clone();
+    match crate::directory::authorize_read(tx, &mut gate, project).await {
+        Ok(()) => (),
+        Err(PgError::Forbidden) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let people = crate::review::resolve_person_ids(tx, tenant, project, &actors).await?;
+    for decision in decisions {
+        if let Some(actor) = decision["reviewer_actor_id"].as_str()
+            && let Some((id, name)) = people.get(actor).and_then(|person| person.active_person())
+            && decision["reviewer_person_id"] == id
+            && !name.trim().is_empty()
+        {
+            decision["reviewer_display_name"] = json!(name);
+        }
+    }
+    // Optional display names must not make a previously readable review exceed its budget.
+    if serde_json::to_vec(&data)
+        .map_err(|_| PgError::SourceDivergence)?
+        .len()
+        > budget
+    {
+        for decision in data["review"]["decisions"].as_array_mut().unwrap() {
+            decision
+                .as_object_mut()
+                .unwrap()
+                .remove("reviewer_display_name");
+        }
+    }
+    Ok(())
+}
+
 // Keep both list reads aligned with the selection in work.observe. An unfinished
 // delivery must be selected again after a snapshot change, even if its contract
 // stayed the same. A completed delivery can retain its original selection.

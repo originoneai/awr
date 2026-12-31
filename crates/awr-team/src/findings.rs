@@ -76,6 +76,12 @@ fn text_ok(text: &str) -> bool {
 }
 
 impl ReviewFinding {
+    /// Whether an exact contract entry can fit in a finding's criterion or rule.
+    /// Membership in the current contract is checked separately.
+    pub fn can_cite_contract_entry(text: &str) -> bool {
+        text_ok(text)
+    }
+
     /// Names only a field whose reference differs from the current contract;
     /// never returns the submitted text or a contract value.
     pub fn unmatched_contract_field(
@@ -108,7 +114,10 @@ impl ReviewFinding {
             return Err(invalid("the summary is blank or too long"));
         }
         for (field, value) in [("criterion", &self.criterion), ("rule", &self.rule)] {
-            if value.as_deref().is_some_and(|v| !text_ok(v)) {
+            if value
+                .as_deref()
+                .is_some_and(|v| !Self::can_cite_contract_entry(v))
+            {
                 return Err(invalid(format!("{field} is blank or too long")));
             }
         }

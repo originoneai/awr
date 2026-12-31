@@ -1759,13 +1759,17 @@ pub(crate) async fn authenticated_read(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    // Audit identity disclosure judges directory-read authority on the
+    // Identity disclosure judges directory-read authority on the
     // unrestricted reader. `resolve_agent_read_delegation` below narrows `auth`
     // to the query's own delegation (one workstream for a stream-scoped grant);
     // the disclosure gate must not inherit that narrowing, nor escape it.
     let directory_auth = matches!(
         request.op.as_str(),
-        "audit.requests" | "audit.development" | "document.history" | "usage.summary"
+        "audit.requests"
+            | "audit.development"
+            | "document.history"
+            | "usage.summary"
+            | "review.inspect"
     )
     .then(|| auth.clone());
     crate::delegation_auth::resolve_agent_read_delegation(tx, &mut auth, project, request, now_ms)
@@ -1979,7 +1983,21 @@ pub(crate) async fn read(
     if matches!(q.op.as_str(), "work.prepare" | "work.snapshot") {
         return read_prepare_or_snapshot(tx, tenant, project, auth, resolved, stream, q).await;
     }
-    read_scoped_op(tx, tenant, project, auth, resolved, stream, q).await
+    let mut response = read_scoped_op(tx, tenant, project, auth, resolved, stream, q).await?;
+    if q.op == "review.inspect"
+        && let Some(reader) = directory_auth
+    {
+        Box::pin(reviews::add_decision_names(
+            tx,
+            tenant,
+            project,
+            reader,
+            &mut response["data"],
+            q.max_context_bytes.unwrap_or(65_536),
+        ))
+        .await?;
+    }
+    Ok(response)
 }
 
 #[inline(never)]
@@ -3080,6 +3098,20 @@ fn read_prepare_or_snapshot<'a>(
             ))
             .await?;
             lessons::inject_within_budget(&mut data, matched_lessons, budget)?;
+            // Optional selectors follow all existing context, guidance and lessons.
+            // They must never change the consumed hash or displace other fields.
+            if let Some(refs) =
+                crate::review_findings::FindingReferences::new(&contract, &contract_hash)
+            {
+                data["finding_references"] = json!(refs);
+                if serde_json::to_vec(&data)
+                    .map_err(|_| PgError::SourceDivergence)?
+                    .len()
+                    > budget
+                {
+                    data.as_object_mut().unwrap().remove("finding_references");
+                }
+            }
         }
 
         if q.op == "work.snapshot" {
