@@ -708,16 +708,31 @@ impl DeliverySyncStore {
     ) -> PgResult<DeliveryPublicationStep> {
         lease_seconds(lease_seconds_value)?;
         let intent = self.leased_intent(tenant, project, bearer, lease).await?;
+        let (step, _) = self
+            .prepare_leased_source(tenant, project, bearer, lease, lease_seconds_value, intent)
+            .await?;
+        Ok(step)
+    }
+
+    async fn prepare_leased_source(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        lease: &DeliverySyncLease,
+        lease_seconds_value: i32,
+        intent: Intent,
+    ) -> PgResult<(DeliveryPublicationStep, bool)> {
         if intent.kind != "source" {
             return Err(PgError::Forbidden);
         }
         let status = self
             .source_publication_status(tenant, project, bearer, &lease.set.work_id)
             .await?;
-        let result = if let Some(id) = intent.publication {
+        let result = if let Some(id) = &intent.publication {
             let publication = status["history"]
                 .as_array()
-                .and_then(|items| items.iter().find(|p| p["publication_id"] == id))
+                .and_then(|items| items.iter().find(|p| p["publication_id"] == id.as_str()))
                 .ok_or(PgError::SourceDivergence)?;
             let fence = publication["fence"]
                 .as_str()
@@ -731,7 +746,7 @@ impl DeliverySyncStore {
                     step: DeliveryPublicationStep {
                         request_id: lease.request(&format!("renew-{fence}")),
                         read_set: lease.set.clone(),
-                        publication_id: id,
+                        publication_id: id.clone(),
                         fence,
                     },
                     lease_seconds: lease_seconds_value,
@@ -764,7 +779,12 @@ impl DeliverySyncStore {
             )
             .await?
         };
-        Ok(DeliveryPublicationStep {
+        // A later failed confirmation can change the phase without undoing a
+        // committed write. The publisher keeps this observation across renewals.
+        let observed = result["data"]["source_written_observed"]
+            .as_bool()
+            .ok_or(PgError::SourceDivergence)?;
+        let step = DeliveryPublicationStep {
             request_id: lease.request("prepared"),
             read_set: lease.set.clone(),
             publication_id: result["data"]["publication_id"]
@@ -775,7 +795,20 @@ impl DeliverySyncStore {
                 .as_str()
                 .ok_or(PgError::SourceDivergence)?
                 .into(),
-        })
+        };
+        if intent
+            .publication
+            .as_ref()
+            .is_some_and(|id| id != &step.publication_id)
+            || version(&step.fence)? <= 0
+            || !matches!(
+                result["data"]["phase"].as_str(),
+                Some("pending" | "failed" | "source_written")
+            )
+        {
+            return Err(PgError::SourceDivergence);
+        }
+        Ok((step, observed))
     }
 
     async fn sync_source_step(
@@ -854,15 +887,35 @@ impl DeliverySyncStore {
                 .acknowledge_sync_refresh(tenant, project, bearer, lease)
                 .await;
         }
-        self.prepare_sync_source(tenant, project, bearer, lease, publication_lease_seconds)
+        lease_seconds(publication_lease_seconds)?;
+        let (mut step, observed) = self
+            .prepare_leased_source(
+                tenant,
+                project,
+                bearer,
+                lease,
+                publication_lease_seconds,
+                intent,
+            )
             .await?;
-        let written = self
-            .write_sync_source(tenant, project, bearer, lease)
-            .await?;
-        if written["data"]["phase"] != "source_written" {
-            return Ok(written);
+        // Use the exact journal and fence returned by this dispatch. Each
+        // guarded transaction still checks authority, ownership and actual bytes.
+        if !observed {
+            step.request_id = lease.request(&format!("write-{}", step.fence));
+            let written = self
+                .publication_step_guarded(tenant, project, bearer, step.clone(), false, lease)
+                .await?;
+            if written["data"]["phase"] != "source_written" {
+                return Ok(written);
+            }
+            if written["data"]["publication_id"] != step.publication_id
+                || written["data"]["fence"] != step.fence
+            {
+                return Err(PgError::SourceDivergence);
+            }
         }
-        self.confirm_sync_source(tenant, project, bearer, lease)
+        step.request_id = lease.request(&format!("confirm-{}", step.fence));
+        self.publication_step_guarded(tenant, project, bearer, step, true, lease)
             .await
     }
 

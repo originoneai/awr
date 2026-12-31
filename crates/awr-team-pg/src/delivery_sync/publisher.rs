@@ -965,6 +965,14 @@ impl DeliverySyncStore {
             None,
         )
         .await?;
+        if worker.is_some() {
+            crate::workstream_auth::authorize_domain_action(
+                &auth,
+                Action::WorkRead,
+                Some(set.workstream_id),
+                Some(&set.work_id),
+            )?;
+        }
         let op = if confirm {
             "delivery.source.confirm"
         } else {
