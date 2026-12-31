@@ -385,6 +385,16 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     return model;
   }
 
+  it.each(['Build helper', null])('uses the assigned agent in the task header, including an undisclosed assignment (%s)', async (name) => {
+    stubPickup({ observationOverrides: { responsibility: {
+      current_executor: { kind: 'agent_run' }, executor_agent_name: name,
+    } } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('task-focus');
+    if (name) expect(screen.getByTestId('task-detail-agent').textContent).toContain(name);
+    else expect(screen.queryByTestId('task-detail-agent')).toBeNull();
+  });
+
   it.each(['zh-CN', 'en-US'])('distinguishes pickup from reported progress in %s', async (language) => {
     await i18n.changeLanguage(language);
     stubPickup();
@@ -713,6 +723,18 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       since_unix_ms: NOW - 1000, release_condition: 'The bank confirms the transfer',
     }],
   };
+
+  it('keeps the latest review in focus when another checkpoint has an older wait', async () => {
+    reviewedTask({ measured: true, simulated: false, observationOverrides: {
+      reporting: { stale_after_ms: 500 },
+      structured_waits: { ...nextWait, reported_at_unix_ms: NOW - 200 },
+    } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe('本轮复核已通过');
+    expect(focus.textContent).toContain('等待合并');
+    expect(screen.queryByTestId('work-structured-waits')).toBeNull();
+  });
 
   const workspaceContract = {
     work_id: 'T-200', completion_policy: 'caller_managed_execution_and_simulated_member_review',
@@ -1654,6 +1676,25 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       observation: { collaboration: { review: { state: 'rejected', current_candidate: false } } },
     } })).toBe('waiting');
     expect(resolveTaskStatus({ ...input, snapshot: { observation: { progress: { phase: 'delivered' } } } })).toBe('claimed');
+  });
+
+  it('does not promote a stale wait to task status or hide an independent newer wait', () => {
+    const waitFreshness = { report_received: { status: 'stale' }, authoritative: { status: 'measured', at_unix_ms: NOW },
+      page_read: { status: 'measured', at_unix_ms: NOW } } as const;
+    const input = { workId: 'one', derivedTask: null, derivedOverview: null, nowUnixMs: NOW, waitFreshness };
+    const report = { checkpoint_id: 'old', reported_at_unix_ms: NOW - DAY, contract_matches_current: true };
+    const observation = {
+      reporting: { stale_after_ms: 500 },
+      progress: { ...report, phase: 'waiting_dependency', stale: true },
+      structured_waits: { ...report, status: 'provided' as const, items: [{
+        waiting_on: { kind: 'group' as const, name: 'Dispatch' }, what: 'Confirm pickup',
+        since_unix_ms: NOW - DAY, release_condition: 'The truck arrives',
+      }] },
+    };
+    expect(resolveTaskStatus({ ...input, snapshot: { observation } })).toBe('unknown');
+    const newer = { ...observation.structured_waits, checkpoint_id: 'new', reported_at_unix_ms: NOW - 100 };
+    expect(resolveTaskStatus({ ...input, snapshot: { observation: { ...observation, structured_waits: newer } } })).toBe('waiting');
+    expect(resolveTaskStatus({ ...input, snapshot: { runtime: { state: 'blocked' }, observation } })).toBe('waiting');
   });
 
   it('only uses the last progress report when checking the age of a wait', () => {

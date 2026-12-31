@@ -410,7 +410,8 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     const inactiveExecution = health === 'inactive'
       && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '');
     const reportAt = time(task.report?.reportedAtUnixMs);
-    const recent = reportAt != null && reportAt <= nowUnixMs && nowUnixMs - reportAt < stalledAfterMs;
+    const recent = task.report?.stale !== true && reportAt != null
+      && reportAt <= nowUnixMs && nowUnixMs - reportAt < stalledAfterMs;
     const recentWorkReport = recent && (task.runtimeState === 'claimed' || task.runtimeState === 'in_progress')
       && task.report?.completed === false;
     // A current report can establish a wait after integration or between

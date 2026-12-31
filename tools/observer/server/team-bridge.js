@@ -1807,6 +1807,13 @@ function overviewHistoricalWorkFromList(item, workstreamId) {
   };
 }
 
+// A report can be submitted by a coordinator while the developer still holds the work.
+function listedExecutor(summary) {
+  const execution = summary.execution;
+  const name = execution?.value?.executor_agent_name;
+  return execution?.reason == null && typeof name === 'string' && name.trim() ? name.trim() : null;
+}
+
 /** Map only facts carried by work.list; unknown is not a measured absence. */
 function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   const task = {};
@@ -1841,13 +1848,14 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   }
   const report = asObject(summary.report);
   const phase = asObject(summary.phase);
-  if (hasField(report, 'value')) {
+  if (hasField(report, 'value') && (report.reason == null || report.value === null)) {
     if (report.value === null) {
       task.report = null;
     } else if (report.value != null && typeof report.value === 'object') {
       task.report = {};
       if (report.value.contract_matches_current === true) {
         copyOverviewField(task, 'phase', phase, 'value');
+        copyOverviewField(task, 'reporterName', asObject(report.value.origin), 'actor_name');
         if (report.value.stale === true) task.report.stale = true;
         if (typeof phase.value === 'string') task.report.completed = phase.value === 'delivered';
         const next = summary.next_action?.value;
@@ -1858,8 +1866,6 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
       if (Number.isSafeInteger(report.as_of_unix_ms) && report.as_of_unix_ms >= 0) {
         task.report.reportedAtUnixMs = report.as_of_unix_ms;
       }
-      const origin = asObject(report.value.origin);
-      copyOverviewField(task, 'agentName', origin, 'actor_name');
     }
   }
   const runtime = asObject(summary.runtime);
@@ -1872,10 +1878,16 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   const execution = asObject(summary.execution);
   if (hasField(execution, 'value')) {
     if (execution.value === null && execution.reason === 'no_session') task.agentActive = false;
-    else if (execution.value != null && typeof execution.value === 'object') {
-      copyOverviewField(task, 'lastCheckpointAtUnixMs', execution.value, 'last_checkpoint_at_unix_ms');
-      if (execution.value.session_state === 'active') task.agentActive = true;
-      else if (execution.value.session_state === 'ended') task.agentActive = false;
+    else if (execution.reason == null && execution.value != null && typeof execution.value === 'object') {
+      const executor = listedExecutor(summary);
+      if (executor) task.agentName = executor;
+      // Older services report session activity without identifying an executor.
+      const legacy = !hasField(execution.value, 'session_matches_executor') && !executor;
+      if (legacy || execution.value.session_matches_executor === true) {
+        copyOverviewField(task, 'lastCheckpointAtUnixMs', execution.value, 'last_checkpoint_at_unix_ms');
+        if (execution.value.session_state === 'active') task.agentActive = true;
+        else if (execution.value.session_state === 'ended') task.agentActive = false;
+      }
     }
   }
   const outcome = asObject(summary.outcome);
@@ -1916,9 +1928,11 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   }
   const externalWait = asObject(summary.external_wait);
   if (hasField(externalWait, 'value')) {
-    if (externalWait.value === null && externalWait.reason === 'none') {
+    if ((runtime.reason == null && runtime.value === 'completed')
+      || (externalWait.value === null && externalWait.reason === 'none')) {
       task.externalWait = null;
-    } else if (externalWait.value != null && typeof externalWait.value === 'object') {
+    } else if (externalWait.reason == null && externalWait.value != null
+      && typeof externalWait.value === 'object' && externalWait.value.stale !== true) {
       const waitObj = {};
       copyOverviewField(waitObj, 'party', externalWait.value);
       copyOverviewField(waitObj, 'what', externalWait.value);
@@ -3069,7 +3083,7 @@ function createTeamBridge(opts) {
         if (!summary) return item;
         const { historical_responsibility, ...row } = item;
         return {
-          ...row, owner_person: summary.owner?.value?.display_name ?? null,
+          ...row, owner_person: summary.owner?.value?.display_name ?? null, agent: listedExecutor(summary),
           ...(summary.owner?.reason === 'not_recorded' && historical_responsibility?.provenance === 'historical'
             ? { historical_responsibility } : {}),
           ...(item.summary ? { summary } : {}),
@@ -3077,7 +3091,6 @@ function createTeamBridge(opts) {
         };
       }
       const key = (item && (item.external_key || item.work_id || item.id)) || 'unknown';
-      const reported = summary?.report?.value;
       const outcome = summary?.outcome?.value;
       const blocker = summary?.blocker?.value;
       return {
@@ -3086,7 +3099,7 @@ function createTeamBridge(opts) {
         owner_person: summary ? summary.owner?.value?.display_name ?? null : (item && item.owner_person) || null,
         ...(summary?.owner?.reason === 'not_recorded' && item.historical_responsibility?.provenance === 'historical'
           ? { historical_responsibility: { provenance: 'historical', name: item.historical_responsibility.name } } : {}),
-        agent: summary ? reported?.origin?.actor_name ?? null : (item && item.agent) || null,
+        agent: summary ? listedExecutor(summary) : (item && item.agent) || null,
         outcome: summary ? outcome?.summary ?? null : (item && item.outcome) || null,
         status: summary ? summary.runtime?.value ?? 'unknown' : (item && (item.status || item.state)) || 'unknown',
         blocker: summary ? blocker?.text ?? null : (item && item.blocker) || null,

@@ -266,6 +266,69 @@ describe('task delivery evidence', () => {
 });
 
 describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', () => {
+  const now = FRESHNESS.authoritative.at_unix_ms;
+  describe.each(['zh-CN', 'en-US'])('wait report freshness in %s', (language) => {
+    it.each([
+      { name: 'fresh report', current: true },
+      { name: 'stale report on the current contract', stale: true, current: false },
+      { name: 'report that expired in transit', receiptStale: true, current: false },
+      { name: 'stale work snapshot', snapshotStale: true, current: false },
+      { name: 'finished work', finished: true, current: false },
+      { name: 'another report with an older wait', id: 'other', at: now - 200, current: false },
+      { name: 'newer but expired wait', id: 'other', at: now - 501, progressAt: now - 600, stale: true, current: false },
+      { name: 'recent work-wide wait after a stale report', id: 'other', at: now - 50, stale: true, receiptStale: true, current: true },
+      { name: 'unconfirmed checkpoint', id: '', current: false },
+      { name: 'conflicting timestamps', at: now - 50, current: false },
+      { name: 'future wait', id: 'other', at: now + 1, current: false },
+    ])('keeps the wait and its release condition for $name', async ({
+      id = 'progress', at = now - 100, progressAt = now - 100, stale = false, finished = false,
+      current, receiptStale = false, snapshotStale = false,
+    }) => {
+      await i18n.changeLanguage(language);
+      const request = 'Confirm the shipment date';
+      const release = 'The carrier confirms pickup';
+      const observation = {
+        runtime: { state: finished ? 'completed' : 'claimed' },
+        reporting: { stale_after_ms: 500 },
+        progress: {
+          checkpoint_id: 'progress', reported_at_unix_ms: progressAt, phase: 'waiting_dependency',
+          summary: 'The warehouse packed the shipment', contract_matches_current: true, stale,
+        },
+        structured_waits: {
+          checkpoint_id: id, reported_at_unix_ms: at, contract_matches_current: true, status: 'provided',
+          items: [{ waiting_on: { kind: 'group', name: 'Shipping team' }, what: request,
+            since_unix_ms: now - 10000, release_condition: release }],
+        },
+      };
+      const freshness = {
+        ...FRESHNESS, report_received: { status: receiptStale ? 'stale' : 'measured', at_unix_ms: progressAt },
+        authoritative: { status: snapshotStale ? 'stale' : 'measured', at_unix_ms: now },
+      };
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/api/team/activity')) return json({ ok: true, data: { items: [] } });
+        const { query } = JSON.parse(String(init?.body));
+        const data = query.op === 'work.snapshot' ? { work_id: WORK.key, observation } : { items: [] };
+        return json({ ok: true, result: { data }, freshness });
+      }));
+      render(
+        <QueryClientProvider client={createAppQueryClient({ retry: false })}><RevocationProvider><MemoryRouter>
+          <WorkDetailPanel project="P-001" work={WORK} reviewRoundId={null} />
+        </MemoryRouter></RevocationProvider></QueryClientProvider>,
+      );
+      await screen.findByTestId('last-report');
+      const heading = i18n.t('plan.detail.waitsTitle');
+      expect(Boolean(screen.queryByRole('heading', { name: heading }))).toBe(current);
+      if (current) expect(screen.getByTestId('work-structured-waits').textContent).toContain(request);
+      await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+      const record = await screen.findByTestId('work-structured-waits');
+      expect(record.textContent).toContain(request);
+      expect(record.textContent).toContain(release);
+      expect(record.textContent?.includes(heading)).toBe(current);
+      expect(record.textContent).toContain(i18n.t(current ? 'plan.detail.waitsDeclaredNote' : 'plan.detail.waitsNeedReview'));
+      expect(record.textContent).not.toMatch(/由执行人自报|Declared by the assignee/);
+    });
+  });
+
   it.each(['zh-CN', 'en-US'])('shows declared wait labels in the summary and history without exposing identifiers in %s', async (language) => {
     await i18n.changeLanguage(language);
     const person = '值班调度（Dispatch lead）';

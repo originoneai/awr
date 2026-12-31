@@ -169,17 +169,20 @@ missing value is explicitly null, with a reason such as `unassigned`,
 never guessed from the task title. A populated field has an as-of time and a
 null reason.
 
-The owner includes the recorded `person_id` and `display_name`. Phase and next
-action come from the latest actual progress report, even when a newer ordinary
-checkpoint contains no progress. Their time is the report's receive time.
+The owner includes the recorded `person_id` and `display_name`. Phase, outcome
+text, reported blocker, next action and author come from the same selected
+[progress report](team-session-feedback.md#read-and-freshness). Their time is
+the report's receive time. A delivery report can come from a supervisor
+while the assignee still holds a claim.
 Runtime and responsibility are read as of the current transaction. `execution`
 is the work's liveness fact: the `active`/`ended` state of its session of
 record under the current ownership version and that session's last checkpoint
 time, or an explicit `no_session` when none exists. Selection uses the same
 rule as `work.observe`: a session holding a live claim first, then an active
-session, then the latest checkpoint, then the newer session id. The fact names
-no session, client or actor (see [Agent activity in work.list
-summaries](work-list-agent-activity.md)). Outcome
+session, then the latest checkpoint, then the newer session id. It can also
+carry the assigned agent's display name and whether the session belongs to
+that agent (see [Agent activity in work.list summaries](work-list-agent-activity.md)).
+Outcome
 retains the reported summary and completed work alongside the selected
 integration's state and `current_binding`. Only a rejection of the current
 selection becomes an integration blocker. Report metadata retains attribution,

@@ -107,7 +107,7 @@ function makeRichModel(overrides: Partial<ProjectListModel> = {}): ProjectListMo
       items: [
         { id: 'T-102', title: '接口第 3 版：提交与错误反馈', projectId: 'demo', ownerPersonId: 'M-003', started: true, agentName: 'Codex', agentActive: false, acceptance: [{ evidence: [{ passed: true, current: true }] }], submittedResultAtUnixMs: NOW - 2 * DAY, integrated: false, report: { completed: false, reportedAtUnixMs: NOW - 2 * DAY }, externalWait: null, commitments: [{ id: 'comm-orders-closure', title: '订单查询与提交闭环', kind: 'project' }] },
         { id: 'T-103', title: '订单页面联调', projectId: 'demo', ownerPersonId: 'M-002', started: true, agentName: 'Claude 桌面', agentActive: true, acceptance: [{ evidence: [] }], submittedResultAtUnixMs: null, integrated: false, report: { completed: false, reportedAtUnixMs: NOW - 60_000 }, externalWait: null, commitments: [{ id: 'comm-orders-closure', title: '订单查询与提交闭环', kind: 'project' }] },
-        { id: 'T-104', title: '空状态检查', projectId: 'demo', ownerPersonId: 'M-002', started: true, agentName: 'Codex', agentActive: false, acceptance: [{ evidence: [] }], submittedResultAtUnixMs: null, integrated: false, report: { completed: false, reportedAtUnixMs: NOW - 2 * DAY }, externalWait: null, commitments: [{ id: 'comm-orders-closure', title: '订单查询与提交闭环', kind: 'project' }] },
+        { id: 'T-104', title: '空状态检查', projectId: 'demo', ownerPersonId: 'M-002', started: true, agentName: 'Codex', reporterName: 'Codex', agentActive: false, acceptance: [{ evidence: [] }], submittedResultAtUnixMs: null, integrated: false, report: { completed: false, reportedAtUnixMs: NOW - 2 * DAY }, externalWait: null, commitments: [{ id: 'comm-orders-closure', title: '订单查询与提交闭环', kind: 'project' }] },
         { id: 'T-105', title: '登录异常处理', projectId: 'demo', ownerPersonId: 'M-003', started: true, agentName: 'Codex', agentActive: false, acceptance: [{ evidence: [] }], submittedResultAtUnixMs: NOW - 2 * DAY, integrated: false, report: { completed: false, reportedAtUnixMs: NOW - 2 * DAY }, externalWait: null, commitments: [] },
         { id: 'T-106', title: '业务验收', projectId: 'demo', ownerPersonId: 'M-004', started: false, agentActive: false, acceptance: [{ evidence: [] }], submittedResultAtUnixMs: null, integrated: false, report: null, externalWait: null, commitments: [{ id: 'comm-orders-closure', title: '订单查询与提交闭环', kind: 'project' }] },
         { id: 'T-109', title: '提交失败的错误码表', projectId: 'demo', ownerPersonId: 'M-003', started: true, agentName: 'Codex', agentActive: false, acceptance: [{ evidence: [{ passed: true, current: true }] }], submittedResultAtUnixMs: NOW - DAY, integrated: false, report: { completed: false, reportedAtUnixMs: NOW - DAY }, externalWait: null, commitments: [] },
@@ -874,10 +874,10 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     await i18n.changeLanguage(language);
     const model = makeRichModel();
     const task = (id: string) => model.input.tasks.items!.find((item) => item.id === id)!;
-    task('T-104').agentName = 'Morgan';
+    Object.assign(task('T-104'), { agentName: 'Build helper', agentActive: true, reporterName: 'Morgan' });
     Object.assign(task('T-103'), { agentActive: true, agentName: null, report: null });
     task('T-106').agentName = 'Unconfirmed name';
-    task('T-105').agentName = 'member_private_42';
+    Object.assign(task('T-105'), { agentName: 'Other helper', reporterName: 'member_private_42' });
     stubDepsFetch({ model: json(model) });
     renderApp('/projects/demo?tab=deps&view=handoffs');
     const handoffs = within(await screen.findByTestId('project-deps-handoffs'));
@@ -897,7 +897,7 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     'withholds the cached reporter from the handoff table (%s)', async (reason) => {
       const model = makeRichModel();
       const overview = makeOverview();
-      model.input.tasks.items!.find((task) => task.id === 'T-104')!.agentName = 'Morgan';
+      Object.assign(model.input.tasks.items!.find((task) => task.id === 'T-104')!, { reporterName: 'Morgan' });
       if (reason === 'different viewer') overview.identity = { actor_id: 'reader', role: 'member', person_id: 'M-003' };
       if (reason === 'incomparable model') model.ordering = 'incomparable';
       if (reason === 'stale model') model.freshness.authoritative.status = 'stale';
@@ -936,6 +936,24 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     expect(cells('订单页面联调')[1].textContent).toBe('沈晴');
   });
 
+  it.each(['zh-CN', 'en-US'] as const)('limits the empty blocker message to recorded waits with partial activity in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const model = emptyOverviewModelResponse();
+    model.input.activity = { coverage: 'partial', reason: 'truncated', items: [] };
+    model.coverage.activity = { status: 'partial', reason: 'truncated', missing: [] };
+    stubDepsFetch({
+      model: json(model),
+      deps: json({ ok: true, result: { data: { work_id: null, items: [], total: 0, next_cursor: null, as_of: { at_unix_ms: NOW } } }, freshness: model.freshness }),
+    });
+    renderApp('/projects/demo?tab=deps');
+    const empty = await screen.findByTestId('project-deps-blockers-empty');
+    expect(empty.textContent).toContain(language === 'zh-CN'
+      ? '已登记的复核、待答问题和外部等待中未发现卡点'
+      : 'No blockers found in recorded reviews, open questions or external waits');
+    expect(screen.getByTestId('project-deps-table-empty')).toBeTruthy();
+    expect(empty.textContent).not.toMatch(/现在没有卡点|No blockers right now/);
+  });
+
   it.each(['zh-CN', 'en-US'] as const)('renders all 7 states cleanly in %s (loading, empty, data, failed, partial, revoked, unknown)', async (language) => {
     await act(async () => { await i18n.changeLanguage(language); });
 
@@ -962,7 +980,7 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
       language === 'zh-CN' ? '这个项目的任务之间还没有登记依赖。' : 'No dependencies have been recorded',
     );
     expect(screen.getByTestId('project-deps-blockers-empty').textContent).toContain(
-      language === 'zh-CN' ? '现在没有卡点。' : 'No blockers right now.',
+      i18n.t('projectDependencies.blockers.empty'),
     );
     cleanup();
 

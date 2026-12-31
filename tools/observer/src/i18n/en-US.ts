@@ -966,7 +966,7 @@ const enUS: Messages = {
       executionEnded: 'Execution ended',
       humanApproval: 'Human approval',
       reportedWaits: 'Previously reported waits',
-      waitsNeedReview: 'These waits still need to be checked against the current requirements',
+      waitsNeedReview: 'This report cannot confirm whether the waits are still active',
       backToPlan: 'Back to work plan',
       ownerLabel: 'Owner',
       agentLabel: 'Agent',
@@ -990,8 +990,8 @@ const enUS: Messages = {
       sourceState: 'Project documents',
       takeoverNote: 'Source takeover status has not been read yet.',
       waitsTitle: 'Current waiting items',
-      waitsDeclaredNote: 'Declared by the assignee; grants no authority by itself',
-      waitsSince: 'Waiting since {{time}}',
+      waitsDeclaredNote: 'Reported in a work update. This does not grant permission',
+      waitsSince: 'Wait began {{time}}',
       waitsReleaseCondition: 'Cleared when: {{condition}}',
       waitsKind: {
         person: 'Person',
@@ -1415,7 +1415,7 @@ const enUS: Messages = {
     blockers: {
       title: 'Blockers',
       loading: 'Reading blockers…',
-      empty: 'No blockers right now.',
+      empty: 'No blockers found in recorded reviews, open questions or external waits',
       readFailed: 'Blocker records could not be read right now and are not treated as none.',
       partialMissing: 'Some records are not fully read ({{parts}}), so this is not treated as no blockers.',
       partialConfirmedNote: 'Some records are not fully read ({{parts}}); confirmed blockers are listed below.',
