@@ -368,7 +368,12 @@ fn add_review_input_schema(command: &mut Value) {
         "context_complete":{"type":"boolean"},"requested_policy":{"type":["string","null"]},
         "findings":{"type":"array","maxItems":32,"items":{
             "type":"object","additionalProperties":false,"required":["finding_key","summary"],
+            "not":{"anyOf":[{"required":["criterion","criterion_ref"]},{"required":["rule","rule_ref"]}]},
             "properties":{
+                "criterion_ref":{"type":"string","pattern":"^a-[0-9a-f]{16}$",
+                    "description":"Same row in work.prepare data.finding_references.acceptance. Omit criterion."},
+                "rule_ref":{"type":"string","pattern":"^r-[0-9a-f]{16}$",
+                    "description":"Same row in work.prepare data.finding_references.hard_rules. Omit rule."},
                 "finding_key":identity,
                 "summary":{"type":"string","minLength":1,"maxLength":2048},
                 "criterion":{"type":"string","minLength":1,"maxLength":2048,
@@ -448,6 +453,10 @@ fn add_review_input_schema(command: &mut Value) {
         flat["description"] = json!(description);
         publish_missing_flat_arg(command, name, flat);
     }
+    // The flat vocabulary already carries the field guidance. Keep the three
+    // decision branches validation-equivalent without repeating that prose.
+    let mut fields = fields;
+    input_contracts::remove_descriptions(&mut fields["findings"]);
     for (op, extra, optional) in [
         (
             "review.open",
@@ -2825,7 +2834,12 @@ mod tests {
 
     #[test]
     fn review_contract_reference_errors_are_specific_bounded_and_do_not_echo_values() {
-        for (field, source) in [("criterion", "acceptance"), ("rule", "hard_rules")] {
+        for (field, source) in [
+            ("criterion", "acceptance"),
+            ("rule", "hard_rules"),
+            ("criterion_ref", "acceptance"),
+            ("rule_ref", "hard_rules"),
+        ] {
             let (status, response) = public_error(PgError::Protocol(format!(
                 "review_input/findings/1/{field}/contract_reference"
             )));
@@ -2847,6 +2861,8 @@ mod tests {
         }
         for message in [
             "review_input/findings/32/criterion/contract_reference",
+            "review_input/findings/32/criterion_ref/contract_reference",
+            "review_input/findings/1/rule_ref/contract_reference/operator-note-sentinel",
             "review_input/findings/01/criterion/contract_reference",
             "review_input/findings/1/operator-note-sentinel/contract_reference",
             "review_input/findings/1/criterion/contract_reference/operator-note-sentinel",

@@ -15,6 +15,7 @@ import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitl
 import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
 import { readableReportLabel, readableReviewReason } from '../core/observation/readable';
 import { reportedWaitState, type ReportedWaitState } from '../core/observation/reported-wait';
+import { blockingReturnSummary, currentReview, decisionReviewer } from '../core/observation/review';
 import { statementText } from '../core/observation/values';
 import { waitPartyLabel } from '../core/observation/wait-party';
 import { humanText } from '../i18n/human-language';
@@ -24,7 +25,7 @@ import { awaitingProgressReport, reportPrecedesEvent } from '../core/overview/ex
 import { isReviewPhase } from '../core/overview/review';
 import { isAuthError } from '../lib/api';
 import { criterionCheckOutcome, humanApprovalForDecision, requirementSupport } from '../lib/delivery';
-import { asArray, asObject, at } from '../lib/json';
+import { asArray, asObject } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
 import { useProjectNavigation } from '../lib/project-navigation';
 import { projectPath } from '../lib/project-path';
@@ -617,12 +618,12 @@ function ReviewOutcomes({
   project,
   workId,
   roundId,
-  currentRoundId,
+  snapshot,
 }: {
   project: string;
   workId: string;
   roundId: string | null;
-  currentRoundId: string | null;
+  snapshot: TeamReadResponse<WorkSnapshotData>;
 }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
@@ -647,10 +648,25 @@ function ReviewOutcomes({
   if (review.work_id !== workId || review.round_id !== roundId) {
     return <p className="work-detail-muted">{t('plan.detail.reviewRoundUnavailable')}</p>;
   }
-  const historical = currentRoundId !== roundId
-    || at(review, ['evidence_provenance', 'review_contract_matches_current']) === false
-    || (at(review, ['submission', 'delivery_required']) !== false && at(review, ['submission', 'candidate_current']) === false);
+  const current = snapshot.result.data.observation?.collaboration?.review;
+  const historical = !currentReview(review, snapshot.result.data, current?.id ?? null);
   const decisions = asArray(review.decisions).map(asObject).filter((decision) => decision !== null);
+  const reviewer = !historical && current?.state === review.state
+    && query.data.freshness.authoritative.status === 'measured' && snapshot.freshness.authoritative.status === 'measured'
+    && (['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const)
+      .every((key) => query.data.result[key] && query.data.result[key] === snapshot.result[key])
+    ? decisionReviewer(review) : null;
+  const findings = blockingReturnSummary(review, i18n.language);
+  const explanation = (decision: Record<string, unknown>) => {
+    const reason = readableReviewReason(decision.reason, i18n.language);
+    if (!reason && !findings) {
+      return decision.reason ? <span>{t('acceptance.reviewReasonUnavailable')}</span> : null;
+    }
+    return <>
+      {reason ? <span>{reason}</span> : null}
+      {findings && findings !== reason ? <span>{t('acceptance.reviewFinding')} · {findings}</span> : null}
+    </>;
+  };
   return (
     <div data-testid="plan-review">
       {historical ? (
@@ -670,6 +686,7 @@ function ReviewOutcomes({
                   {t(decision.decision === 'approve' ? 'outcomeReviews.states.approved'
                     : decision.decision === 'reject' ? 'outcomeReviews.states.rejected' : 'outcomeReviews.states.unknown')}
                 </span>
+                <span>{reviewer ? t('plan.detail.reviewedBy', { name: reviewer }) : t('plan.detail.reviewerNameUnavailable')}</span>
                 {decision.independence_kind === 'simulated_member_independent' || decision.approval_basis === 'simulated_member_independent_review'
                   ? <span>{t('acceptance.simulatedReview')}</span>
                   : <ObservationValue value={decision.independence_kind} field="independence_kind" />}
@@ -679,10 +696,7 @@ function ReviewOutcomes({
                   </Typography.Text>
                 ) : null}
                 {decision.decided_at_unix_ms != null ? <RecordedTime value={decision.decided_at_unix_ms} /> : null}
-                {decision.reason ? (
-                  <span>{readableReviewReason(decision.reason, i18n.language)
-                    ?? humanText('reportedContentUnavailable', i18n.language)}</span>
-                ) : null}
+                {explanation(decision)}
               </Space>
             </List.Item>
           )}
@@ -771,7 +785,7 @@ function RecordsTab({
         {snapshot.isPending ? <Spin /> : snapshot.isError || incomplete ? (
           <p className="work-detail-muted">{t('plan.detail.reviewRoundUnavailable')}</p>
         ) : (
-          <ReviewOutcomes project={project} workId={workId} roundId={selected} currentRoundId={currentRoundId} />
+          <ReviewOutcomes project={project} workId={workId} roundId={selected} snapshot={snapshot.data} />
         )}
       </section>
       {snapshot.isSuccess && !roundId ? <ReportRecord data={snapshot.data.result.data} currentWait={currentWait} /> : null}

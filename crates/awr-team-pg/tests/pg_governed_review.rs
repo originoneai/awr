@@ -5,110 +5,23 @@
 mod common;
 #[path = "fixtures/workstream_access.rs"]
 mod fixture;
+#[path = "fixtures/review_actors.rs"]
+mod review_actors;
+use review_actors::*;
 #[path = "fixtures/governance.rs"]
 mod governed;
 
-use awr_team_pg::{PgError, WorkstreamReadStore, workstream_credential_hash};
+use awr_team_pg::{PgError, WorkstreamReadStore};
 use fixture::*;
 use governed::*;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-const RUNNER: &str =
-    "awr1.runner-sys.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-const REVIEWER_TOKEN: &str =
-    "awr1.reviewer-h.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const INPUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const RESULT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-async fn seed_review_actors(admin: &Client) {
-    admin
-        .batch_execute(
-            "INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status) VALUES
-                ('reader-tenant','runner','system','Runner','active')
-             ON CONFLICT DO NOTHING;
-             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role) VALUES
-                ('reader-tenant','reader-project','runner','worker')
-             ON CONFLICT DO NOTHING;
-             INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES
-                ('reader-tenant','reader-project','person-author','Author','active'),
-                ('reader-tenant','reader-project','reviewer','Reviewer','active')
-             ON CONFLICT DO NOTHING;
-             INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status) VALUES
-                ('reader-tenant','reader-project','bind-agent','person-author','agent','active')
-             ON CONFLICT DO NOTHING;",
-        )
-        .await
-        .unwrap();
-    for (id, actor, client, token) in [
-        ("runner-sys", "runner", "cli-runner", RUNNER),
-        ("reviewer-h", "reviewer", "cli-reviewer", REVIEWER_TOKEN),
-    ] {
-        let hash = workstream_credential_hash(token).unwrap();
-        admin
-            .execute(
-                "INSERT INTO awr_team.credentials(tenant_id,id,actor_id,client_id,secret_hash)
-                 VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
-                &[&TENANT, &id, &actor, &client, &hash],
-            )
-            .await
-            .unwrap();
-    }
-    let stream: String = admin
-        .query_one(
-            "SELECT workstream_id FROM awr_team.sessions WHERE id='session-a'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    for (client, actor) in [("cli-runner", "runner"), ("cli-reviewer", "reviewer")] {
-        admin
-            .execute(
-                "INSERT INTO awr_team.workstream_grants(
-                    tenant_id,project_id,actor_id,client_id,workstream_id,
-                    authority_version,can_read,can_write)
-                 VALUES($1,$2,$3,$4,$5,1,true,true)
-                 ON CONFLICT DO NOTHING",
-                &[&TENANT, &PROJECT, &actor, &client, &stream],
-            )
-            .await
-            .unwrap();
-    }
-    for (session, actor, client) in [
-        ("session-runner", "runner", "cli-runner"),
-        ("session-reviewer", "reviewer", "cli-reviewer"),
-    ] {
-        admin
-            .execute(
-                "INSERT INTO awr_team.sessions(
-                    tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,
-                    conversation_id,state,workstream_id,ownership_version)
-                 VALUES($1,$2,$3,'main','a',$4,$5,$3,'active',$6,1)
-                 ON CONFLICT DO NOTHING",
-                &[&TENANT, &PROJECT, &session, &actor, &client, &stream],
-            )
-            .await
-            .unwrap();
-    }
-    enable_writes(admin).await;
-    admin
-        .batch_execute(
-            "UPDATE awr_team.project_memberships
-             SET role='developer', independent_review=true,
-                 membership_version=membership_version+1
-             WHERE tenant_id='reader-tenant' AND project_id='reader-project'
-               AND actor_id='reviewer';
-             UPDATE awr_team.workstream_grants
-             SET can_write=true, grant_version=grant_version+1
-             WHERE client_id IN ('cli-runner','cli-reviewer')",
-        )
-        .await
-        .unwrap();
 }
 
 async fn insert_succeeded_execution(admin: &Client, id: &str, contract_hash: &str, fence: i64) {
@@ -415,6 +328,136 @@ fn decision_args(round_id: &Value, extra: Value) -> Value {
         args[key] = value.clone();
     }
     args
+}
+
+fn referenced_finding(key: &str, field: &str, reference: &Value) -> Value {
+    let mut finding = blocking_finding(key);
+    finding.as_object_mut().unwrap().remove("criterion");
+    finding[field] = reference.clone();
+    finding
+}
+
+#[tokio::test]
+async fn prepared_finding_references_fit_after_context_and_record_only_exact_text() {
+    let governed = candidate("governed_enforce", complete());
+    let (_g, admin, _, store) = setup_with_specs(files(&governed)).await;
+    seed_review_actors(&admin).await;
+    let evidence = submitted(
+        &admin,
+        &store,
+        "exec-short",
+        "ev-short",
+        b"short-references",
+    )
+    .await;
+    let round = open_round(&store, "open-short", &evidence).await["round_id"].clone();
+    let mut data = prepare(&store, REVIEWER_TOKEN, "a").await["data"].clone();
+    let references = data
+        .as_object_mut()
+        .unwrap()
+        .remove("finding_references")
+        .unwrap();
+    for (source, prefix) in [("acceptance", "a-"), ("hard_rules", "r-")] {
+        let entries = data["published_contract"][source].as_array().unwrap();
+        assert_eq!(references[source].as_array().unwrap().len(), entries.len());
+        let key = references[source][0].as_str().unwrap();
+        assert_eq!(key.len(), 18);
+        assert!(key.starts_with(prefix));
+        assert!(
+            key[2..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+    }
+    // Exact legacy budget: keep guidance, the contract and the original consumed hash.
+    let mut q = query("work.prepare");
+    q.work_id = Some("a".into());
+    q.max_context_bytes = Some(serde_json::to_vec(&data).unwrap().len());
+    let tight = store
+        .query(TENANT, PROJECT, REVIEWER_TOKEN, q)
+        .await
+        .unwrap();
+    assert_eq!(tight["data"], data);
+
+    let criterion = &references["acceptance"][0];
+    let rule = &references["hard_rules"][0];
+    let by_criterion = referenced_finding("C", "criterion_ref", criterion);
+    let by_rule = referenced_finding("R", "rule_ref", rule);
+    let mut both_criteria = by_criterion.clone();
+    both_criteria["criterion"] = json!("verified");
+    let mut null_text = by_criterion.clone();
+    null_text["criterion"] = Value::Null;
+    let mut both_rules = by_rule.clone();
+    both_rules["rule"] = json!("preserve compatibility");
+    for (field, bad) in [
+        (
+            "criterion_ref",
+            referenced_finding("R", "criterion_ref", rule),
+        ),
+        ("rule_ref", referenced_finding("R", "rule_ref", criterion)),
+        ("criterion_ref", both_criteria),
+        ("criterion_ref", null_text),
+        ("rule_ref", both_rules),
+        (
+            "criterion_ref",
+            referenced_finding("R", "criterion_ref", &json!("unknown-sentinel")),
+        ),
+    ] {
+        let note = json!({"finding_key":"NOTE", "summary":"A deferred observation"});
+        let error = run_err(
+            &store,
+            REVIEWER_TOKEN,
+            "decide-short",
+            "review.decide",
+            decision_args(&round, json!({"decision":"reject","findings":[note,bad]})),
+        )
+        .await;
+        let diagnostic = error.review_finding_input_diagnostic().unwrap();
+        assert_eq!(
+            diagnostic["invalid_field"],
+            format!("/args/findings/1/{field}")
+        );
+        assert_eq!(diagnostic["constraint"], "exact_current_contract_reference");
+        assert_eq!(diagnostic["request_reserved"], false);
+        assert!(
+            !diagnostic
+                .to_string()
+                .contains(bad[field].as_str().unwrap())
+        );
+    }
+
+    let result = run(
+        &store,
+        REVIEWER_TOKEN,
+        "decide-short",
+        "review.decide",
+        decision_args(
+            &round,
+            json!({"decision":"reject","findings":[by_criterion,by_rule]}),
+        ),
+    )
+    .await;
+    assert_eq!(result["findings"]["open_blocking"], json!(["C", "R"]));
+    let mut q = query("review.inspect");
+    q.work_id = Some("a".into());
+    q.review_round_id = Some(round.as_str().unwrap().into());
+    let inspected = store.query(TENANT, PROJECT, A, q).await.unwrap();
+    let findings = inspected["data"]["review"]["findings"]["findings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        findings.len(),
+        2,
+        "failed attempts must leave no prior findings"
+    );
+    for (key, field, text) in [
+        ("C", "criterion", "verified"),
+        ("R", "rule", "preserve compatibility"),
+    ] {
+        let saved = findings.iter().find(|f| f["finding_key"] == key).unwrap();
+        assert_eq!(saved[field], text);
+        assert_eq!(saved["severity"], "blocking");
+    }
 }
 
 #[tokio::test]
@@ -924,7 +967,9 @@ async fn returning_again_requires_a_current_in_scope_finding() {
     .await;
     let second = open_round(&store, "same-version", &ev).await;
     assert_eq!(second["re_review"]["bundle_changed"], false);
-    let mut delta = blocking_finding("delta");
+    let prepared = prepare(&store, REVIEWER_TOKEN, "a").await;
+    let reference = &prepared["data"]["finding_references"]["acceptance"][0];
+    let mut delta = referenced_finding("delta", "criterion_ref", reference);
     delta["scope"] = json!({"kind":"delta"});
     for (op, extra) in [
         ("review.return", json!({})),
@@ -947,7 +992,7 @@ async fn returning_again_requires_a_current_in_scope_finding() {
             "{refused:?}"
         );
     }
-    let mut repeated = blocking_finding("F2");
+    let mut repeated = referenced_finding("F2", "criterion_ref", reference);
     repeated["scope"] = json!({"kind":"unresolved","finding_key":"F1"});
     let result = run(
         &store,

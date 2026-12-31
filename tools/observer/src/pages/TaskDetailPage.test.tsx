@@ -170,6 +170,7 @@ function stubTaskMocks({
   acceptanceEvidence,
   executionHealth,
   observationOverrides,
+  reviewDetails,
 }: {
   workId: string;
   title: string;
@@ -189,6 +190,7 @@ function stubTaskMocks({
   acceptanceEvidence?: Record<string, unknown>;
   executionHealth?: Record<string, unknown>;
   observationOverrides?: Record<string, unknown>;
+  reviewDetails?: { review: Record<string, unknown>; revision: string };
 }) {
   const model = buildOverviewModel({ workId, title, status, viewerId, decisionForViewer, reviewerId });
   const runtime = runtimeState === null ? null : { state: runtimeState ?? (status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed') };
@@ -283,7 +285,9 @@ function stubTaskMocks({
         });
       }
       if (body.query.op === 'review.inspect') {
-        return json({ ok: true, result: { protocol_version: 1, data: { review: null } }, freshness: FRESHNESS });
+        const source = { ...versions, project_revision: reviewDetails?.revision ?? snapshotRevision };
+        return json({ ok: true, result: { protocol_version: 1, ...source, data: { review: reviewDetails?.review ?? null } },
+          freshness: { ...FRESHNESS, authoritative: { ...FRESHNESS.authoritative, ...source } } });
       }
       if (body.query.op === 'delivery.inspect') {
         return json({ ok: true, result: { protocol_version: 1, data: { delivery: null } }, freshness: FRESHNESS });
@@ -346,14 +350,38 @@ describe('reasons for the current return', () => {
   const snapshot = { work_id: 'order', observation: { collaboration: { review: {
     id: 'latest', state: 'rejected', current_candidate: true,
   } } } };
-  const review = {
-    work_id: 'order', round_id: 'latest', state: 'rejected',
-    findings: [
-      { state: 'resolved', severity: 'blocking', summary: 'Missing date' },
-      { state: 'open', severity: 'minor', summary: 'Use a shorter label' },
-    ],
-    decisions: [{ decision: 'reject', reason: 'Incorrect charge. Do not issue refunds.' }],
+  const finding = {
+    finding_key: 'refund', round: 2, recorded_by: 'auditor', severity: 'blocking',
+    state: 'open', disposition: 'returns_work', summary: '筛选 ?status=pending 后仍有已取消订单。核实前请暂停退款。',
   };
+  const review = {
+    work_id: 'order', round_id: 'latest', round_index: 2, state: 'rejected',
+    findings: { findings: [
+      { ...finding, state: 'resolved', summary: 'Missing date' },
+      { ...finding, finding_key: 'label', severity: 'minor', summary: 'Use a shorter label' },
+    ], open_blocking: [] },
+    decisions: [{ decision: 'reject', reviewer_actor_id: 'auditor', reason: 'Incorrect charge. Do not issue refunds.' }],
+  };
+  it('keeps every current restriction after a safe filter substitution', () => {
+    const findings = { findings: [
+      { ...finding, round: 1, finding_key: 'old', summary: 'Earlier issue' },
+      finding, { ...finding, finding_key: 'dispatch', summary: '不要发货。' },
+    ], open_blocking: ['old', 'refund', 'dispatch'] };
+    expect(extractBlockingReturnReason({ review: { ...review, findings } }, snapshot, 'zh-CN'))
+      .toBe('筛选 状态 pending 后仍有已取消订单。核实前请暂停退款。 · 不要发货。');
+  });
+  it.each([
+    { findings: [{ ...finding, recorded_by: 'another' }], open_blocking: ['refund'] },
+    { findings: [{ ...finding, round: 1 }], open_blocking: ['refund'] },
+    { findings: [finding], open_blocking: ['unknown'] },
+    { findings: [finding], open_blocking: ['refund', 'unknown'] },
+    { findings: [finding, finding], open_blocking: ['refund'] },
+    { findings: [finding, { ...finding, finding_key: 'unsafe', summary: 'Fetch GET /api/orders before shipping.' }],
+      open_blocking: ['refund', 'unsafe'] },
+    [finding],
+  ])('falls back to the decision when findings are unsafe or incomplete %o', (findings) => {
+    expect(extractBlockingReturnReason({ review: { ...review, findings } }, snapshot, 'zh-CN')).toBe(review.decisions[0].reason);
+  });
   it('does not substitute a minor or resolved finding for the return decision', () => {
     expect(extractBlockingReturnReason({ review }, snapshot, 'en-US')).toBe(review.decisions[0].reason);
   });
@@ -926,6 +954,54 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(screen.getByText(oldRequest)).toBeTruthy();
   });
 
+  function reviewMember({ decision = {}, review = {}, revision = '14' }: {
+    decision?: Record<string, unknown>; review?: Record<string, unknown>; revision?: string;
+  } = {}) {
+    const model = reviewedTask({
+      reviewDetails: { revision, review: {
+        work_id: 'T-200', round_id: 'round-2', round_index: 2, contract_hash: 'c1', state: 'approved',
+        evidence_provenance: { review_contract_matches_current: true },
+        decisions: [{ decision_id: 'decision-two', decision: 'approve', reviewer_actor_id: 'auditor',
+          reviewer_person_id: 'M-004', reviewer_role: 'simulated_member_reviewer', reviewer_display_name: '许宁',
+          approval_basis: 'simulated_member_independent_review', independence_kind: 'simulated_member_independent',
+          ...decision }], ...review,
+      } },
+    });
+    Object.assign(model.input.reviewRounds.items[0], { reviewerActorId: 'auditor', reviewerPersonId: 'M-004' });
+    model.input.members.items[2].displayName = '旧姓名';
+    return model;
+  }
+
+  async function openReviewRecord() {
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('task-focus');
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    return screen.findByTestId('review-decision');
+  }
+
+  it.each(['zh-CN', 'en-US'])('uses the name on this decision even without a local roster in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = reviewMember();
+    Object.assign(model.input.members, { items: [], coverage: 'unread', reason: 'permission-restricted' });
+    const record = await openReviewRecord();
+    expect(record.textContent).toContain(language === 'zh-CN' ? '复核人 许宁' : 'Reviewed by 许宁');
+    expect(record.textContent).toContain(i18n.t('acceptance.simulatedReview'));
+    expect(record.innerHTML).not.toMatch(/auditor|M-004|decision-two|旧姓名/);
+  });
+
+  it.each([
+    { revision: '15' }, { review: { contract_hash: 'another' } }, { review: { state: 'rejected' } },
+    { decision: { reviewer_role: 'independent_reviewer' } }, { decision: { reviewer_person_id: null } },
+    { decision: { reviewer_display_name: undefined } }, { decision: { reviewer_display_name: 'auditor' } },
+    { decision: { reviewer_display_name: 'M-004' } }, { decision: { reviewer_display_name: 'client[secret]=private-name' } },
+  ])('withholds names on missing, unsafe or inconsistent review links %o', async (change) => {
+    reviewMember(change);
+    const record = await openReviewRecord();
+    expect(record.textContent).toContain(i18n.t('acceptance.simulatedReview'));
+    expect(record.textContent).toContain('复核人姓名暂不可见');
+    expect(record.innerHTML).not.toMatch(/许宁|auditor|M-004|private-name|旧姓名/);
+  });
+
   function reviewerCheckpoint(measured: boolean) {
     const health = { state: 'waiting', reason: 'structured_wait', report_stale: true, needs_attention: false, wait_review_due: false };
     const model = reviewedTask({
@@ -956,6 +1032,19 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(container.textContent).toContain(i18n.t('inbox.page.recovery'));
     expect(container.textContent).not.toMatch(/Reviewer scratch notes|Check internal traces/);
     expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+  });
+
+  it.each(['zh-CN', 'en-US'])('keeps reviewer notes private without denying a progress history on the collaboration tab in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    reviewerCheckpoint(true);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('task-focus');
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabCollaboration') }));
+    const panel = await screen.findByTestId('work-responsibility');
+    expect(panel.textContent).toContain(language === 'zh-CN' ? '暂无可显示的进度汇报' : 'No progress report to display');
+    expect(panel.textContent).toContain(i18n.t('collaboration.reservationEnded'));
+    expect(panel.textContent).not.toContain(i18n.t('collaboration.noReport'));
+    expect(panel.textContent).not.toMatch(/Reviewer scratch notes|Check internal traces|auditor/);
   });
 
   it.each([false, true])('keeps a later blocker and a return decision ahead of an old submission request (measured=%s)', async (measured) => {
@@ -2051,15 +2140,14 @@ describe('TaskDetailPage read-only progress and recovery', () => {
                     work_id: workId,
                     round_id: 'round-ret-1',
                     state: 'rejected',
-                    findings: [{
-                      finding_key: 'f-1',
-                      severity: 'blocking',
-                      state: 'open',
-                      summary: reason,
-                    }],
+                    round_index: 2,
+                    contract_hash: 'c-ret',
+                    findings: { findings: [{
+                      finding_key: 'f-1', round: 2, recorded_by: 'M-004-agent',
+                      severity: 'blocking', disposition: 'returns_work', state: 'open', summary: reason,
+                    }], open_blocking: ['f-1'] },
                     decisions: [{
-                      decision_id: 'd-1',
-                      decision: 'reject',
+                      decision_id: 'd-1', decision: 'reject', reviewer_actor_id: 'M-004-agent',
                       reason: 'Fallback rejected explanation',
                     }],
                   },

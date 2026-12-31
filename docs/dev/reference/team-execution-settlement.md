@@ -154,6 +154,17 @@ server separately checks the submitted bytes; passing tests alone cannot supply
 the stopped/effect assertions. Other execution policies retain their distinct
 output and artifact digest semantics.
 
+Before requesting independent review of Git work, make sure the reviewer can retrieve the exact
+commit and its parents from an authorized source or a verifiable bundle. A commit ID in a report
+does not provide the Git objects. Do not update the shared target or send credentials to enable
+review. Workspace settlement grants no publication rights.
+
+For a review without a delivery route, `review.inspect` can expose a read query under
+`data.review.submission.artifacts` for the primary evidence bound to the round. Use
+`segment_query` when offered to read all parts. Check the bytes against the digest and verify
+the Git changes separately. A readable report alone establishes neither repository access nor
+delivery. If the commit cannot be inspected, request the missing evidence before approval.
+
 Completion and repository integration need one digest in four places: the
 output the settled execution reported, the `payload.output_digest` the evidence
 declares, the receipt's, and the sha256 of the stored artifact. The service says

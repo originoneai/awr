@@ -1028,6 +1028,7 @@ export interface WorkSnapshotData {
 
 export interface ReviewDecision {
   decision: string;
+  reviewer_display_name?: string | null;
   decision_id: string;
   approval_basis: string;
   human_approval: boolean;

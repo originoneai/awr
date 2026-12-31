@@ -99,7 +99,7 @@ pub(super) struct Decide {
     reason: String,
     /// Findings of this decision; the severity of each is derived, never stated.
     #[serde(default)]
-    findings: Vec<crate::review_findings::SubmittedFinding>,
+    findings: Vec<crate::review_findings::SubmittedFindingInput>,
     /// How an approval deals with the blocking findings that were open.
     #[serde(default)]
     resolutions: Vec<crate::review_findings::Resolution>,
@@ -130,7 +130,7 @@ pub(super) struct DecideUnified {
     decision: String,
     reason: String,
     #[serde(default)]
-    findings: Vec<crate::review_findings::SubmittedFinding>,
+    findings: Vec<crate::review_findings::SubmittedFindingInput>,
     #[serde(default)]
     resolutions: Vec<crate::review_findings::Resolution>,
 }
@@ -3466,6 +3466,58 @@ pub(crate) fn review_decision_role(approval_basis: &str) -> Option<&'static str>
     }
 }
 
+/// A workspace review has no candidate manifest. Offer only the primary
+/// evidence pinned by the inspected round, never other files from the run.
+async fn workspace_review_artifact(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+    evidence: &str,
+    expected: &str,
+) -> PgResult<Option<Value>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT a.id, a.content FROM awr_team.evidence e
+             JOIN awr_team.artifacts a ON (a.tenant_id,a.project_id,a.id)
+                 =(e.tenant_id,e.project_id,e.artifact_id)
+             WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3 AND e.id=$4
+               AND e.status='active' AND e.revoked_at IS NULL AND e.output_digest=$5
+               AND a.state='finalized' AND a.sha256=$5 AND a.byte_length BETWEEN 0 AND $6
+               AND octet_length(a.content)=a.byte_length",
+            &[
+                &tenant,
+                &project,
+                &work,
+                &evidence,
+                &expected,
+                &(crate::WorkstreamQuery::MAX_ARTIFACT_BYTES as i64),
+            ],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let id: String = row.get(0);
+    let bytes: &[u8] = row.get(1);
+    if !identity(&id) || sha256_hex(bytes) != expected {
+        return Ok(None);
+    }
+    let mut query = json!({"protocol_version":1,"op":"artifact.content",
+        "work_id":work,"artifact_id":id,"expected_sha256":expected});
+    if bytes.len() > 65_536 {
+        query["max_context_bytes"] = json!(bytes.len());
+    }
+    let mut reference = json!({"primary_evidence":true,"manifest_artifact_id":null,
+        "byte_length":bytes.len().to_string(),"query":query});
+    if bytes.len() > 2048 {
+        query["op"] = json!("artifact.segment");
+        query.as_object_mut().unwrap().remove("max_context_bytes");
+        reference["segment_query"] = query;
+    }
+    Ok(Some(reference))
+}
+
 async fn inspect_review_evidence_provenance(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -3478,6 +3530,7 @@ async fn inspect_review_evidence_provenance(
     execution_id: Option<&str>,
     artifact_digest: Option<&str>,
     execution_result_digest: Option<&str>,
+    submission: &mut Value,
 ) -> PgResult<Value> {
     let (work_binding, ownership_version) =
         crate::workstream_read::work_binding(tx, tenant, project, auth, work_id).await?;
@@ -3637,6 +3690,28 @@ async fn inspect_review_evidence_provenance(
             execution.as_ref(),
         )
     };
+    if submission["delivery_required"] == false
+        && submission["reason"] == "legacy_evidence_review"
+        && evidence_integrity_valid
+        && contract_matches_current
+        && (execution_id.is_none() || execution_inspectable)
+        && execution_consistency.status != "contradicted"
+        && let Some(expected) = artifact_digest
+        && let Some(reference) =
+            workspace_review_artifact(tx, tenant, project, work_id, evidence_id, expected).await?
+    {
+        let query = reference
+            .get("segment_query")
+            .unwrap_or(&reference["query"]);
+        submission["guidance"] = json!({
+            "when":"this round has readable primary evidence",
+            "because":["the stored bytes match the artifact digest pinned by this round"],
+            "action":{"op":query["op"],"query":query,
+                "note":"Read the full primary artifact and check its digest. For Git work, independently check the exact commit through an authorized source. This report alone does not verify the repository."},
+            "recheck_on":"evidence, contract, review or permission changes"
+        });
+        submission["artifacts"] = json!([reference]);
+    }
     Ok(json!({
         "binding_status":"exact",
         "trust_basis":trust_basis,
@@ -3736,6 +3811,18 @@ pub(crate) async fn inspect_review(
     }
     let work: String = row.get(1);
     let evidence: Option<String> = row.get(8);
+    let decision_due = row.get::<_, String>(5) == "open";
+    let mut submission = crate::delivery_sync::review_submission::inspect(
+        tx,
+        tenant,
+        project,
+        auth,
+        &work,
+        evidence.as_deref(),
+        Some(row.get::<_, String>(3).as_str()),
+        decision_due,
+    )
+    .await?;
     data["review"]["evidence_provenance"] = inspect_review_evidence_provenance(
         tx,
         tenant,
@@ -3748,20 +3835,10 @@ pub(crate) async fn inspect_review(
         row.get::<_, Option<String>>(9).as_deref(),
         row.get::<_, Option<String>>(10).as_deref(),
         row.get::<_, Option<String>>(11).as_deref(),
+        &mut submission,
     )
     .await?;
-    let decision_due = row.get::<_, String>(5) == "open";
-    data["review"]["submission"] = crate::delivery_sync::review_submission::inspect(
-        tx,
-        tenant,
-        project,
-        auth,
-        &work,
-        evidence.as_deref(),
-        Some(row.get::<_, String>(3).as_str()),
-        decision_due,
-    )
-    .await?;
+    data["review"]["submission"] = submission;
     if let Some(findings) = crate::review_findings::block(tx, tenant, project, &work).await? {
         data["review"]["findings"] = findings;
     }

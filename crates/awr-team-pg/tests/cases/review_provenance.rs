@@ -37,6 +37,54 @@ async fn inspect_provenance(
         .map(|value| value["data"]["review"]["evidence_provenance"].clone())
 }
 
+async fn assert_no_primary_artifact(store: &WorkstreamReadStore, round: &Value) {
+    let mut q = query("review.inspect");
+    q.work_id = Some("a".into());
+    q.review_round_id = Some(round["round_id"].as_str().unwrap().into());
+    let inspected = store
+        .query(TENANT, PROJECT, REVIEWER_TOKEN, q)
+        .await
+        .unwrap();
+    let submission = &inspected["data"]["review"]["submission"];
+    assert_eq!(submission["artifacts"], json!([]));
+    assert_ne!(submission["guidance"]["action"]["op"], "artifact.content");
+    assert_ne!(submission["guidance"]["action"]["op"], "artifact.segment");
+}
+
+#[tokio::test]
+async fn review_inspect_workspace_links_only_the_artifact_bound_to_the_round() {
+    let (_guard, admin, db, store) = setup().await;
+    let chain = caller_chain_in_workspace(&admin, &db, &store, Some("review-workspace")).await;
+    let mut q = query("review.inspect");
+    q.work_id = Some("a".into());
+    q.review_round_id = Some(chain["round_id"].as_str().unwrap().into());
+    let inspected = store
+        .query(TENANT, PROJECT, REVIEWER_TOKEN, q)
+        .await
+        .unwrap();
+    let review = &inspected["data"]["review"];
+    assert_eq!(review["evidence_id"], chain["evidence_id"]);
+    assert_eq!(review["execution_id"], chain["execution_id"]);
+    assert_eq!(review["submission"]["delivery_required"], false);
+    assert_eq!(
+        review["submission"]["artifacts"].as_array().unwrap().len(),
+        1
+    );
+    let query = &review["submission"]["artifacts"][0]["query"];
+    assert_eq!(query["expected_sha256"], chain["result_digest"]);
+    let read = store
+        .query(
+            TENANT,
+            PROJECT,
+            REVIEWER_TOKEN,
+            serde_json::from_value(query.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["data"]["text"], "caller artifact");
+    assert!(!review.to_string().contains("caller artifact"));
+}
+
 fn assert_unverifiable_without_execution_facts(provenance: &Value, reason: &str) {
     let consistency = &provenance["execution_consistency"];
     assert_eq!(consistency["status"], "unverifiable");
@@ -132,6 +180,7 @@ async fn review_inspect_handles_missing_evidence_and_execution_without_granting_
         .await
         .unwrap();
     assert_eq!(missing["binding_status"], "not_bound");
+    assert_no_primary_artifact(&store, &round).await;
     assert_eq!(missing["evidence_inspection"]["reason"], "no_bound_evidence");
     assert!(missing["trust_basis"].is_null());
     assert!(missing["evidence_inspection"]["query"].is_null());
@@ -183,6 +232,7 @@ async fn review_inspect_does_not_disclose_cross_work_evidence_provenance() {
         .await
         .unwrap();
     assert_eq!(provenance["binding_status"], "not_inspectable");
+    assert_no_primary_artifact(&store, &round).await;
     assert_eq!(
         provenance["evidence_inspection"]["reason"],
         "not_in_review_work_scope"
@@ -208,6 +258,7 @@ async fn review_inspect_marks_stale_contract_and_withholds_stale_execution_query
     assert_eq!(provenance["trust_basis"], "caller_asserted");
     assert_eq!(provenance["review_contract_matches_current"], false);
     assert_eq!(provenance["currentness"], "stale_contract");
+    assert_no_primary_artifact(&store, &round).await;
     assert_eq!(
         provenance["execution_inspection"]["reason"],
         "stale_review_contract"
@@ -249,6 +300,7 @@ async fn review_inspect_withholds_execution_facts_after_ownership_changes() {
     );
     assert!(provenance["execution_inspection"]["query"].is_null());
     assert_unverifiable_without_execution_facts(&provenance, "execution_not_inspectable");
+    assert_no_primary_artifact(&store, &round).await;
 
     let mut evidence_query = query("evidence.inspect");
     evidence_query.work_id = Some("a".into());
@@ -292,6 +344,7 @@ async fn review_inspect_does_not_trust_tampered_caller_payload() {
     );
     assert!(provenance["execution_inspection"]["query"].is_null());
     assert_unverifiable_without_execution_facts(&provenance, "evidence_digest_mismatch");
+    assert_no_primary_artifact(&store, &round).await;
     assert!(provenance["execution_consistency"]["claimed_success"].is_null());
 }
 
@@ -373,6 +426,7 @@ async fn review_inspect_does_not_leak_cross_work_or_cross_scope_execution_facts(
             .await
             .unwrap();
         assert_eq!(provenance["binding_status"], "exact", "{execution_id}");
+        assert_no_primary_artifact(&store, &round).await;
         assert_eq!(
             provenance["execution_inspection"]["reason"],
             "not_inspectable_in_current_work_binding",
