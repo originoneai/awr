@@ -724,14 +724,17 @@ describe('deriveWorkPlan', () => {
     });
   });
 
-  it('withholds stale instructions even when a decision is absent and the blocker is still active', () => {
+  it('keeps a reminder for an old report but requires separate evidence of an active blocker', () => {
     const { plan, model, task, report } = structuredWaitFixture();
     model.input.reviewRounds = { coverage: 'complete', items: [] };
     Object.assign(task.executionHealth, { needs_attention: true, wait_review_due: true });
     Object.assign(report, { stale: true });
+    expect(plan().allTasks[0]).toMatchObject({ status: 'unknown', nextStep: null, attention: 'wait_review_due' });
+    task.runtimeState = 'blocked';
     expect(plan().allTasks[0]).toMatchObject({ status: 'waiting', nextStep: null, attention: 'wait_review_due' });
+    task.runtimeState = 'claimed';
     Object.assign(report, { stale: false });
-    expect(plan().allTasks[0].nextStep).toBe(report.nextAction);
+    expect(plan().allTasks[0]).toMatchObject({ status: 'waiting', nextStep: report.nextAction });
   });
 
   it.each([true, false])('retires a pre-review instruction but keeps the wait and counts (repository: %s)', (repository) => {

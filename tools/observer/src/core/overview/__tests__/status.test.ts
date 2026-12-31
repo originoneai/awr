@@ -368,6 +368,57 @@ describe('verified and unknown guards', () => {
     expect(one({ ...task, report: null }).status).toBe('unknown');
   });
 
+  it.each([
+    ['structured_wait', 'waiting_dependency'],
+    ['reported_dependency', 'waiting_dependency'],
+    ['reported_blocker', 'blocked'],
+    ['reported_ready', 'ready_for_review'],
+  ])('does not carry a stale wait report forward from %s after the dependency clears', (reason, phase) => {
+    const reportedAtUnixMs = NOW - 30 * 60_000;
+    const consumer = startedTask('packing', {
+      runtimeState: 'claimed', phase,
+      report: { completed: false, stale: true, reportedAtUnixMs },
+      executionHealth: { state: 'waiting', reason, needs_attention: false, wait_review_due: false, wait_since_unix_ms: reportedAtUnixMs },
+    });
+    const dependencyStatus = (satisfied: boolean) => deriveOverview(makeInput({
+      tasks: complete([consumer, startedTask('stock')]),
+      dependencies: complete([dependency('packing', 'stock', { satisfied })]),
+    })).tasks[0].status;
+    expect(dependencyStatus(false)).toBe('waiting');
+    expect(dependencyStatus(true)).toBe('unknown');
+  });
+
+  it.each(['structured_wait', 'reported_ready'])('requires current evidence for %s after approval and a stale wait report', (reason) => {
+    const reportedAtUnixMs = NOW - 30 * 60_000;
+    const reviewRounds = complete([reviewRound('packing', 'approved', { decidedAtUnixMs: reportedAtUnixMs - 60_000 })]);
+    const health = { state: 'waiting', reason, needs_attention: false, wait_review_due: false, wait_since_unix_ms: reportedAtUnixMs };
+    const task = startedTask('packing', {
+      runtimeState: 'claimed', phase: 'ready_for_review', executionHealth: health,
+      report: { completed: false, stale: true, reportedAtUnixMs },
+    });
+    const newer = { ...health, reason: 'structured_wait', wait_since_unix_ms: NOW - 1000 };
+    expect(one({ ...task, executionHealth: newer }, { reviewRounds }).status).toBe('waiting');
+    expect(one(task, { reviewRounds, decisions: complete([decision('packing')]) }).status).toBe('waiting');
+    expect(one(task, { reviewRounds }).status).toBe('unknown');
+  });
+
+  it('keeps independent blockers and a renewed handoff visible after a stale wait report', () => {
+    const report = { completed: false, stale: true, reportedAtUnixMs: NOW - 30 * 60_000 };
+    const task = startedTask('packing', {
+      runtimeState: 'claimed', phase: 'waiting_dependency', report,
+      executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: report.reportedAtUnixMs },
+    });
+    expect(one({ ...task, runtimeState: 'blocked' }).status).toBe('waiting');
+    expect(one(task, { decisions: complete([decision('packing')]) }).status).toBe('waiting');
+    expect(one(task, { reviewRounds: complete([reviewRound('packing', 'open')]) }).status).toBe('review');
+    expect(one({ ...task, executionHealth: { ...task.executionHealth!, wait_since_unix_ms: NOW - 1000 } }).status).toBe('waiting');
+    const released = { ...task, runtimeState: 'unclaimed', started: false, agentActive: false };
+    const renewed = { ...report, stale: false, reportedAtUnixMs: NOW - 1000 };
+    expect(one({ ...released, report: renewed }).status).toBe('waiting');
+    expect(one(released).status).toBe('unknown');
+  });
+
   it('keeps rejected integration separate from a review return and gives completion and recovery priority', () => {
     const task = baseTask('sync', {
       runtimeState: 'unclaimed', started: false, integrationRejected: true, integrated: false,

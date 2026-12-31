@@ -1,6 +1,6 @@
 import { deriveOverviewInsights } from './insights';
 import { isReviewPhase, latestReviewRound } from './review';
-import { awaitingIntegrationRepair, waitingAfterRelease } from './execution';
+import { awaitingIntegrationRepair, staleReportedWait, waitingAfterRelease } from './execution';
 import {
   OVERVIEW_PARTS,
   WAIT_KINDS,
@@ -331,6 +331,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (task.runtimeState !== 'completed' && task.executionHealth?.state === 'waiting'
       && task.executionHealth.reason === 'open_wait') return result('waiting');
 
+    const staleWait = staleReportedWait(task, nowUnixMs);
     // Approval covers the submitted work. A separate decision, dependency
     // or later wait still needs attention, even in the same report phase.
     if (round?.current === true && round.state === 'approved'
@@ -340,7 +341,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       const since = time(task.executionHealth.wait_since_unix_ms);
       const reviewed = time(round.decidedAtUnixMs);
       if (task.externalWait || decisionState(taskId) === true || dependencyState(taskId) === true
-        || (since != null && reviewed != null && since >= reviewed && since <= nowUnixMs)) {
+        || (!staleWait && since != null && reviewed != null && since >= reviewed && since <= nowUnixMs)) {
         return result('waiting');
       }
     }
@@ -436,7 +437,13 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (task.definitionState === 'draft' && health === 'inactive' && task.executionHealth?.reason === 'work_inactive') {
       return result('planned');
     }
-    if (health === 'waiting') return result('waiting');
+    if (health === 'waiting') {
+      if (staleWait && task.runtimeState !== 'blocked' && !task.externalWait
+        && dependencyState(taskId) !== true && decisionState(taskId) !== true) {
+        return result('unknown', ['execution-unconfirmed']);
+      }
+      return result('waiting');
+    }
     if (health === 'silent' || health === 'activity_without_progress') return result('stalled');
     if (health === 'recovery') return result('unknown', ['outcome-unconfirmed']);
     if (task.definitionState !== 'draft' && task.runtimeState === 'blocked') {

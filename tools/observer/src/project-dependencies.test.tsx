@@ -7,6 +7,7 @@ import { defaultVisibleText, findForbiddenVisibleText, findHumanLanguageViolatio
 import { revokeObservationReads } from './lib/queries';
 import { projectOwnerNames } from './core/observation';
 import { deriveOverview } from './core/overview';
+import { complete, makeInput, startedTask } from './core/overview/__tests__/factories';
 import type { TeamOverviewResponse } from './lib/types';
 import type { ProjectListModel } from './components/projects/project-list-model';
 import { emptyOverviewModelResponse } from './test-fixtures/overview-model';
@@ -868,6 +869,28 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     }
     Object.assign(row, { observation_summary: { owner: { value: { person_id: 'M-002' } } } });
     expect(projectOwnerNames(model, overview)(task)).toBe('沈晴');
+  });
+
+  it.each(['zh-CN', 'en-US'])('distinguishes a stale wait report from a renewed wait in the handoff table in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const overview = makeOverview();
+    const since = NOW - 30 * 60_000;
+    const tasks = overview.works.slice(0, 2).map((work, index) => startedTask(work.key, {
+      title: work.title, projectId: overview.project, runtimeState: work.status, phase: 'waiting_dependency',
+      report: { completed: false, stale: index === 0, reportedAtUnixMs: index === 0 ? since : NOW - 1000 },
+      executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: since },
+    }));
+    const input = makeInput({ tasks: complete(tasks), options: { nowUnixMs: NOW, stalledAfterDays: 2 } });
+    const deps = makeDepsReply();
+    deps.result.data.items = [];
+    deps.result.data.total = 0;
+    stubDepsFetch({ model: json(makeRichModel({ input })), overview: json(overview), deps: json(deps) });
+    renderApp('/projects/demo?tab=deps&view=handoffs');
+    const panel = within(await screen.findByTestId('project-deps-handoffs'));
+    const status = async (title: string) => (await panel.findByText(title)).closest('tr')!.cells[3].textContent;
+    expect(await status(overview.works[1].title)).toBe(i18n.t('display.taskStatus.waiting.label'));
+    expect(await status(overview.works[0].title)).toBe(i18n.t('display.taskStatus.unknown.label'));
   });
 
   it.each(['zh-CN', 'en-US'] as const)('distinguishes the reporter from ownership and active work in %s', async (language) => {

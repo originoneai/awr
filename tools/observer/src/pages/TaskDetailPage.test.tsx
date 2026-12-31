@@ -1678,6 +1678,40 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(resolveTaskStatus({ ...input, snapshot: { observation: { progress: { phase: 'delivered' } } } })).toBe('claimed');
   });
 
+  it.each(['zh-CN', 'en-US'])('keeps a stale wait report in history without claiming a current wait in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const workId = 'packing';
+    const reportedAt = NOW - 30 * 60_000;
+    const stamp = { checkpoint_id: 'stock-check', reported_at_unix_ms: reportedAt, contract_matches_current: true };
+    const phase = 'waiting_dependency';
+    const executionHealth = { state: 'waiting', reason: 'structured_wait', needs_attention: false,
+      wait_review_due: false, wait_since_unix_ms: reportedAt };
+    const request = 'Confirm the stock count';
+    const model = stubTaskMocks({
+      workId, title: 'Pack the shipment', status: 'running', runtimeState: 'claimed', leaseLive: true,
+      executionHealth: { ...executionHealth, report_stale: true },
+      observationOverrides: {
+        reporting: { stale_after_ms: 15 * 60_000 },
+        progress: { ...stamp, phase, stale: true, summary: 'The packing list is ready' },
+        structured_waits: { ...stamp, status: 'provided', items: [{
+          waiting_on: { kind: 'group', name: 'Warehouse' }, what: request,
+          since_unix_ms: reportedAt, release_condition: 'Stock confirmed',
+        }] },
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      phase, executionHealth, report: { completed: false, stale: true, reportedAtUnixMs: reportedAt },
+    });
+    renderTaskDetail(`/tasks/${workId}?scope=${model.project}`);
+    const focus = await screen.findByTestId('task-focus');
+    expect.soft(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.unknown'));
+    expect(screen.queryByTestId('work-structured-waits')).toBeNull();
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    const record = await screen.findByTestId('work-structured-waits');
+    expect(record.textContent).toContain(request);
+    expect(record.textContent).toContain(i18n.t('plan.detail.waitsNeedReview'));
+  });
+
   it('does not promote a stale wait to task status or hide an independent newer wait', () => {
     const waitFreshness = { report_received: { status: 'stale' }, authoritative: { status: 'measured', at_unix_ms: NOW },
       page_read: { status: 'measured', at_unix_ms: NOW } } as const;
@@ -1696,6 +1730,19 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(resolveTaskStatus({ ...input, snapshot: { observation: { ...observation, structured_waits: newer } } })).toBe('waiting');
     expect(resolveTaskStatus({ ...input, snapshot: { runtime: { state: 'blocked' }, observation } })).toBe('waiting');
   });
+
+  it.each(['ready_for_review', 'in_review', 'testing', 'waiting_for_answer'])(
+    'does not infer a current phase from a stale wait report during %s', (phase) => {
+      const input = { workId: 'packing', derivedTask: null, derivedOverview: null, nowUnixMs: NOW };
+      const runtime = { state: 'claimed' };
+      const progress = { phase, reported_at_unix_ms: NOW - 2 * DAY, stale: true };
+      const collaboration = { review: { state: 'open', current_candidate: true } };
+      expect(resolveTaskStatus({ ...input, snapshot: { runtime, observation: { progress, collaboration } } })).toBe('review');
+      expect(resolveTaskStatus({ ...input, snapshot: { runtime, observation: { progress } } })).toBe('unknown');
+      const retired = { ...progress, stale: false, contract_matches_current: false };
+      expect(resolveTaskStatus({ ...input, snapshot: { runtime, observation: { progress: retired } } })).toBe('unknown');
+    },
+  );
 
   it('only uses the last progress report when checking the age of a wait', () => {
     const unknownDerived = { status: 'unknown' as const } as Parameters<typeof resolveTaskStatus>[0]['derivedTask'];
