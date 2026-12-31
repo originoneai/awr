@@ -1,14 +1,16 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router';
 import type { ReactNode } from 'react';
+import { complete, makeInput } from '../core/overview/__tests__/factories';
 import i18n from '../i18n';
 import { createAppQueryClient, revokeObservationReads } from '../lib/queries';
 import { RevocationProvider } from '../lib/revocation';
 import type { DependencyObservation } from '../lib/types';
 import { DependencyDetails, DependencyObservations, DownstreamObservations } from './DependencyObservations';
+import { WorkDetailPanel } from './WorkDetailPanel';
 import { WorkResponsibility } from './WorkResponsibility';
 
 const AT = 1793534400000;
@@ -26,11 +28,13 @@ function edge(overrides: Partial<DependencyObservation> = {}): DependencyObserva
   };
 }
 
+const freshness = {
+  authoritative: { status: 'measured', at_unix_ms: AT, project_revision: '8', source_snapshot_id: 'current', coordinator_epoch: '1' },
+  page_read: { status: 'measured', at_unix_ms: AT }, report_received: { status: 'not_measured' },
+} as const;
+
 function response(data: unknown) {
-  return new Response(JSON.stringify({ ok: true, result: { data }, freshness: {
-    authoritative: { status: 'measured', at_unix_ms: AT },
-    page_read: { status: 'measured', at_unix_ms: AT }, report_received: { status: 'not_measured' },
-  } }), { headers: { 'content-type': 'application/json' } });
+  return new Response(JSON.stringify({ ok: true, result: { data }, freshness }), { headers: { 'content-type': 'application/json' } });
 }
 
 function error(code: string) {
@@ -58,7 +62,7 @@ function expectProductOnly(container: HTMLElement) {
   expect(container.querySelector('details, pre, code')).toBeNull();
 }
 
-afterEach(async () => { vi.unstubAllGlobals(); await i18n.changeLanguage('zh-CN'); });
+afterEach(async () => { vi.unstubAllGlobals(); await act(async () => { await i18n.changeLanguage('zh-CN'); }); });
 
 describe('dependency observation', () => {
   it.each(['zh-CN', 'en-US'])('shows only readable direct consumers, their owners and gaps in %s', async (language) => {
@@ -110,7 +114,9 @@ describe('dependency observation', () => {
 
   it.each(['zh-CN', 'en-US'])('presents version relationships and only sends read operations in %s', async (language) => {
     await i18n.changeLanguage(language);
-    const { container, calls } = mount(<DependencyObservations project="portal" />, () => response({
+    const data = { work_id: 'customer-portal', runtime: { state: 'claimed', selected_completion_id: null } };
+    const snapshot = { ok: true, result: { data }, freshness } as const;
+    const { container, calls } = mount(<DependencyObservations project="portal" workId={data.work_id} snapshot={snapshot} />, () => response({
       items: [edge()], total: 1, next_cursor: null, as_of: { at_unix_ms: AT },
     }));
     const detail = await screen.findByTestId('dependency-detail');
@@ -121,6 +127,86 @@ describe('dependency observation', () => {
     expect(upstream.getAttribute('href')).toBe('/tasks/customer-api?scope=portal');
     expect(calls.every((query) => query.op === 'dependencies.list')).toBe(true);
     expectProductOnly(container);
+  });
+
+  it.each(['zh-CN', 'en-US'])('retires only the execution hint for a completed consumer in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const user = userEvent.setup();
+    const work = { key: 'customer-portal', title: 'Build the customer portal', workstream_id: 'web',
+      status: 'completed', detail_loaded: true, contract_hash: DIGEST, next_step: null, agent: null, owner_person: null };
+    const runtime = { state: 'completed', selected_completion_id: INTERNAL };
+    const changed = edge({ provider_work_id: 'refunds', provider_title: 'Prepare refunds',
+      consumed_version: { ...VERSION, receipt_id: 'older' }, validity: 'upstream_changed', reason: 'execution_inputs_changed' });
+    const { client } = mount(<WorkDetailPanel project="portal" work={work} reviewRoundId={null} />, query => {
+      if (query.op === 'work.snapshot') return response({ work_id: work.key, runtime, observation: { runtime } });
+      if (query.op === 'dependencies.list') return response({
+        work_id: work.key, items: [edge(), changed], total: 2, next_cursor: null, as_of: { at_unix_ms: AT },
+      });
+      return response({ items: [], total: 0, next_cursor: null, as_of: { at_unix_ms: AT } });
+    });
+    await user.click(await screen.findByRole('tab', { name: i18n.t('plan.detail.tabCollaboration') }));
+    const detail = await screen.findByTestId('dependency-detail');
+    expect(detail.textContent).toContain(i18n.t('collaboration.matchesAvailable'));
+    expect(detail.textContent).toContain(i18n.t('collaboration.matchesAdopted'));
+    expect(detail.textContent).not.toContain(i18n.t('collaboration.continueWork'));
+    expect(detail.textContent).not.toContain(i18n.t('collaboration.next'));
+    expectProductOnly(detail);
+
+    await user.click(screen.getByRole('button', { name: /Prepare refunds/ }));
+    expect(detail.textContent).toContain(i18n.t('collaboration.otherInput'));
+    expect(detail.textContent).toContain(i18n.t('collaboration.inputsChanged'));
+    expect(detail.textContent).toContain(i18n.t('collaboration.askRecheck'));
+    await user.click(screen.getByRole('button', { name: /Deliver the customer API/ }));
+
+    Object.assign(runtime, { state: 'unclaimed', selected_completion_id: null });
+    await act(async () => { await client.refetchQueries(); });
+    await waitFor(() => expect(detail.textContent).toContain(i18n.t('collaboration.continueWork')));
+  });
+
+  it.each([
+    { runtime: { state: 'claimed' }, observed: { state: 'completed', selected_completion_id: INTERNAL } },
+    { runtime: null, observed: { state: 'claimed' } },
+    { runtime: { state: 'claimed' }, observed: null },
+    { runtime: { state: 'completed', selected_completion_id: null } },
+    { runtime: { state: 'claimed' }, revision: '7' },
+    { runtime: null },
+    { runtime: { state: 'claimed', selected_completion_id: INTERNAL } },
+  ])('does not direct execution on conflicting or incomplete work records %o', async ({ runtime, observed, revision }) => {
+    const data = { work_id: 'customer-portal', runtime, observation: { runtime: observed } };
+    const snapshot = await response(data).json();
+    snapshot.freshness.authoritative.project_revision = revision ?? '8';
+    mount(<DependencyObservations project="portal" workId={data.work_id} snapshot={snapshot} />, () => response({
+      items: [edge()], total: 1, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    expect((await screen.findByTestId('dependency-detail')).textContent).not.toContain(i18n.t('collaboration.continueWork'));
+  });
+
+  it.each(['zh-CN', 'en-US'])('matches project completion to the selected consumer only in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const user = userEvent.setup();
+    const items = [edge(), edge({ work_id: 'orders', work_title: 'Show orders' }),
+      edge({ work_id: 'returns', work_title: 'Manage returns' }), edge({ work_id: 'billing', work_title: 'Update billing' })];
+    const source = {
+      project: 'portal', freshness,
+      input: makeInput({ tasks: complete([
+        { projectId: 'portal', id: 'customer-portal', runtimeState: 'completed', simulatedCompletion: true },
+        { projectId: 'portal', id: 'orders', runtimeState: 'claimed', report: { completed: true } },
+        { projectId: 'other', id: 'returns', runtimeState: 'completed', completionVerified: true },
+        { projectId: 'portal', id: 'billing', runtimeState: 'completed' },
+      ]) }),
+    } as const;
+    const { calls } = mount(<DependencyObservations project="portal" overview={source} />, () => response({
+      items, total: items.length, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    const detail = await screen.findByTestId('dependency-detail');
+    expect(detail.textContent).not.toContain(i18n.t('collaboration.continueWork'));
+    await user.click(screen.getByRole('button', { name: /Show orders/ }));
+    expect(detail.textContent).toContain(i18n.t('collaboration.continueWork'));
+    for (const item of items.slice(2)) {
+      await user.click(screen.getByRole('button', { name: new RegExp(item.work_title) }));
+      expect(detail.textContent).not.toContain(i18n.t('collaboration.continueWork'));
+    }
+    expect(calls.every(query => query.op === 'dependencies.list')).toBe(true);
   });
 
   it.each(['zh-CN', 'en-US'])('keeps a pinned historical delivery valid when other work changes in %s', async (language) => {

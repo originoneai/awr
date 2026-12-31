@@ -1823,3 +1823,72 @@ test('a new claim does not inherit the previous report or its timestamp', async 
     await upstream.close();
   }
 });
+
+test('the report clock stays private even without a claim-specific report field', () => {
+  const progress = { reported_at_unix_ms: 400, recorded_project_revision: '12' };
+  const observation = { progress, missing: { progress: 'permission_restricted' } };
+  for (const data of [observation, { observation, progress }]) {
+    assert.deepEqual(readFreshness({ ...ENVELOPE, data }, 5000).report_received, { status: 'not_measured' });
+  }
+});
+
+test('the last report on completed work is independent of the remaining claim time', async () => {
+  const runtime = { state: 'completed', selected_completion_id: 'accepted' };
+  const submitted = {
+    phase: 'ready_for_review', summary: 'Ready to check', stale: true, reported_at_unix_ms: 600,
+    recorded_project_revision: '12', contract_matches_current: true, reported_contract_hash: 'same',
+    origin: { actor_name: 'Author', session_id: 'author-session' },
+  };
+  const delivered = {
+    ...submitted, phase: 'delivered', summary: 'Delivery confirmed', stale: false, reported_at_unix_ms: 850,
+    recorded_project_revision: '19', origin: { actor_name: 'Coordinator', session_id: 'delivery-session' },
+  };
+  const observation = {
+    work_id: 'WORK', contract_hash: 'same', runtime,
+    session: { id: 'author-session', state: 'active' }, claim: { state: 'active', lease_live: true },
+    progress: delivered, current_progress: submitted,
+  };
+  let outer = runtime;
+  const upstream = await startMockUpstream(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const data = JSON.parse(body).op === 'work.observe' ? observation
+      : { work_id: 'WORK', contract_hash: 'same', runtime: outer, observation };
+    response.end(JSON.stringify({ ...ENVELOPE, workstream_id: 'stream', data }));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  const read = async (op) => {
+    const query = { protocol_version: 1, op, work_id: 'WORK', workstream_id: 'stream' };
+    const { json } = await req(bridge.base, 'POST', '/api/team/read', { body: { project: 'demo', query } });
+    assert.equal(json.ok, true);
+    return { data: json.result.data.observation ?? json.result.data, time: json.freshness.report_received };
+  };
+  try {
+    for (const op of ['work.snapshot', 'work.observe']) {
+      const { data, time } = await read(op);
+      assert.deepEqual(data.progress, delivered);
+      assert.deepEqual(data.current_progress, submitted);
+      assert.deepEqual(data.claim, observation.claim);
+      assert.equal(time.at_unix_ms, delivered.reported_at_unix_ms);
+      assert.equal(time.project_revision, delivered.recorded_project_revision);
+    }
+    for (outer of [null, { state: 'claimed' }, { state: 'completed', selected_completion_id: 'other' }]) {
+      const conflict = await read('work.snapshot');
+      assert.deepEqual(conflict.data.progress, submitted);
+      assert.equal(conflict.time.at_unix_ms, submitted.reported_at_unix_ms);
+    }
+    outer = runtime;
+    observation.claim.lease_live = false;
+    delete observation.current_progress;
+    assert.deepEqual((await read('work.snapshot')).data.progress, delivered);
+    observation.claim.lease_live = true;
+    observation.current_progress = submitted;
+    runtime.state = 'claimed';
+    const reopened = await read('work.snapshot');
+    assert.deepEqual(reopened.data.progress, submitted);
+    assert.equal(reopened.time.at_unix_ms, submitted.reported_at_unix_ms);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
