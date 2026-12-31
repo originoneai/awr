@@ -3,14 +3,17 @@ import { Alert, Button, Card, Col, Descriptions, Flex, Row, Space, Spin, Tag, Ty
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { readsAsName, workLabel } from '../core/observation';
+import { readsAsName, workLabel, type WorkStateSnapshot } from '../core/observation';
 import type { OverviewInput } from '../core/overview';
 import { isAuthError } from '../lib/api';
 import { dependenciesQueryOptions } from '../lib/collaboration';
+import { compareAuthoritative } from '../lib/contract';
 import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { taskPath } from '../lib/task-path';
-import type { DependencyObservation, DependencyVersion } from '../lib/types';
+import type {
+  DependencyObservation, DependencyVersion, PlaneFreshness, TeamOverviewModelResponse, TeamReadResponse, WorkSnapshotData,
+} from '../lib/types';
 import { RecordedTime } from './RecordedTime';
 import { FreshnessBadge } from './FreshnessBadge';
 import { ObservationForbidden } from './states';
@@ -21,8 +24,48 @@ export function sameDelivery(left: DependencyVersion | null, right: DependencyVe
   return left.receipt_id === right.receipt_id && left.contract_hash === right.contract_hash;
 }
 
+interface DependencyProps {
+  project: string;
+  workId?: string | null;
+  snapshot?: TeamReadResponse<WorkSnapshotData>;
+  overview?: Pick<TeamOverviewModelResponse, 'project' | 'freshness' | 'input'>;
+}
+
+// A usable upstream result says nothing about whether its consumer is still open.
+function consumerOpen(
+  { project, workId, snapshot, overview }: DependencyProps,
+  consumer: string,
+  current?: PlaneFreshness,
+) {
+  const source = (workId ? snapshot : overview)?.freshness?.authoritative;
+  if (!consumer || source?.status !== 'measured' || current?.status !== 'measured'
+    || source.comparison === 'incomparable' || current.comparison === 'incomparable'
+    || compareAuthoritative(current, source) !== 'replace') return false;
+
+  if (workId) {
+    const data = snapshot?.result.data;
+    if (consumer !== workId || data?.work_id !== consumer
+      || (data.observation?.work_id && data.observation.work_id !== consumer)) return false;
+    const { runtime, observation }: WorkStateSnapshot = data;
+    const observed = observation?.runtime;
+    if (runtime === null || observed === null || runtime?.selected_completion_id != null
+      || observed?.selected_completion_id != null || (runtime && observed && runtime.state !== observed.state)) return false;
+    const state = (runtime ?? observed)?.state;
+    return state === 'claimed' || state === 'unclaimed';
+  }
+
+  if (overview?.project !== project || overview.input.tasks.coverage !== 'complete') return false;
+  const rows = overview.input.tasks.items.filter(task => task.id === consumer);
+  const task = rows[0];
+  return rows.length === 1 && task.projectId === project
+    && (task.runtimeState === 'claimed' || task.runtimeState === 'unclaimed')
+    && !task.completionVerified && !task.simulatedCompletion && !task.personalVerified;
+}
+
 /** Version relationships are product facts. Exact identities remain in service records. */
-export function DependencyDetails({ item, project }: { item: DependencyObservation; project: string }) {
+export function DependencyDetails({ item, project, open = false }: {
+  item: DependencyObservation; project: string; open?: boolean;
+}) {
   const { t, i18n } = useTranslation();
   const { detailState } = useProjectNavigation(project);
   function versionLabel(field: 'required_version' | 'available_version' | 'adopted_version' | 'consumed_version') {
@@ -50,7 +93,7 @@ export function DependencyDetails({ item, project }: { item: DependencyObservati
     dependency_binding_invalidated: 'dependencyChanged', dependency_policy_mismatch: 'agreementCheck',
   } as const;
   const reason = item.reason && Object.hasOwn(reasons, item.reason) ? reasons[item.reason as keyof typeof reasons] : null;
-  const next = item.validity === 'valid' ? 'continueWork'
+  const next = item.validity === 'valid' ? (open ? 'continueWork' : null)
     : item.reason === 'permission_restricted' ? 'checkAccess'
       : item.reason === 'completion_unavailable' ? 'waitForDelivery'
         : item.reason === 'adoption_not_recorded' ? 'askAdoption' : 'askRecheck';
@@ -76,15 +119,16 @@ export function DependencyDetails({ item, project }: { item: DependencyObservati
       <Alert showIcon type={item.validity === 'valid' ? 'success' : 'warning'}
         message={t(item.validity === 'valid' ? 'collaboration.deliveryAvailable' : 'collaboration.needsAttention')}
         description={reason ? t(`collaboration.${reason}`) : undefined} />
-      <div>
+      {next ? <div>
         <Typography.Text strong>{t('collaboration.next')}</Typography.Text>
         <Typography.Paragraph style={{ marginBottom: 0 }}>{t(`collaboration.${next}`)}</Typography.Paragraph>
-      </div>
+      </div> : null}
     </Flex>
   </Card>;
 }
 
-export function DependencyObservations({ project, workId = null }: { project: string; workId?: string | null }) {
+export function DependencyObservations(props: DependencyProps) {
+  const { project, workId = null } = props;
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
   const [cursors, setCursors] = useState<Array<string | null>>([null]);
@@ -141,7 +185,8 @@ export function DependencyObservations({ project, workId = null }: { project: st
         </Col>
         <Col xs={24} xl={12}>
           <div className="dep-obs-detail-sticky">
-            {current ? <DependencyDetails item={current} project={project} /> : null}
+            {current ? <DependencyDetails item={current} project={project}
+              open={consumerOpen(props, current.work_id, query.data?.freshness?.authoritative)} /> : null}
           </div>
         </Col>
       </Row>}

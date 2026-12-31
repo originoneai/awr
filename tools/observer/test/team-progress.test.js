@@ -312,3 +312,32 @@ test('detail reports respect explicit claim boundaries without inventing a clien
   assert.deepEqual(mapObservation({ ...data, current_progress: current }).progress_report, current);
   assert.equal(data.progress.summary, 'Earlier assignment');
 });
+
+test('only a confirmed completion can replace claim progress with a matching work report', () => {
+  const submitted = { summary: 'Submitted', origin: { session_id: 'author' }, contract_matches_current: true,
+    reported_contract_hash: 'current', recorded_project_revision: '9' };
+  const progress = { ...submitted, summary: 'Delivered', origin: { session_id: 'reviewer' }, recorded_project_revision: '10' };
+  const runtime = { state: 'completed', selected_completion_id: 'chosen' };
+  const data = { runtime, contract_hash: 'current', progress, current_progress: submitted,
+    session: { id: 'author', state: 'active' }, claim: { state: 'active', lease_live: true } };
+  assert.equal(mapObservation(data).progress_report, progress);
+  for (const change of [
+    { runtime: { state: 'claimed', selected_completion_id: 'chosen' } },
+    { runtime: { state: 'completed', selected_completion_id: ' ' } },
+    { runtime: { state: 'completed' } },
+    { progress: { ...progress, contract_matches_current: false } },
+    { progress: { ...progress, reported_contract_hash: 'old' } },
+    { progress: { ...progress, recorded_project_revision: '8' } },
+    { progress: null },
+  ]) {
+    assert.equal(mapObservation({ ...data, ...change }).progress_report, submitted);
+  }
+  const { current_progress, ...withoutClaimReport } = data;
+  for (const sample of [withoutClaimReport, data, { ...data, current_progress: null }]) {
+    const restricted = mapObservation({ ...sample, missing: { progress: 'permission_restricted' } });
+    assert.equal(restricted.progress_report, null);
+    assert.equal(restricted.missing.progress, 'permission_restricted');
+  }
+  assert.equal(mapObservation({ ...data, current_progress: null, runtime: { state: 'claimed' } }).progress_report, null);
+  assert.equal(data.current_progress, submitted);
+});

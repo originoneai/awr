@@ -605,7 +605,7 @@ function CollaborationTab({
       </section>
       <section className="work-detail-section">
         <h2 className="work-detail-section-title">{t('plan.detail.dependenciesTitle')}</h2>
-        <DependencyObservations key={work.key} project={project} workId={work.key} />
+        <DependencyObservations key={work.key} project={project} workId={work.key} snapshot={snapshot.isSuccess ? snapshot.data : undefined} />
       </section>
       <DownstreamObservations project={project} workId={work.key} input={overview} />
     </div>

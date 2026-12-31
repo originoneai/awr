@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const { forCurrentClaim, mapObservation, mapStructuredWaits, validStructuredWaits, createGithubObserver } = require('./team-progress');
+const { forDisplay, mapObservation, mapStructuredWaits, validStructuredWaits, createGithubObserver } = require('./team-progress');
 const { projectDirectory } = require('./directory');
 const { createDemoOrganization, DemoReadError, DEMO_FUTURE_READ_OPS, canonicalOverviewInput, demoOverviewAsOf,
   canonicalProjectList, canonicalPeriodUpdates, canonicalOrganizationDirectory,
@@ -1656,8 +1656,8 @@ function readFreshness(result, readAtMs, { asOfClock = null } = {}) {
   const reporting = (data && (data.reporting || (data.observation && data.observation.reporting))) || null;
   const declaredBound = reporting && Number.isFinite(reporting.stale_after_ms) ? reporting.stale_after_ms : null;
   const observation = data?.observation ?? data;
-  const progress = observation && Object.hasOwn(observation, 'current_progress')
-    ? observation.current_progress : observation?.progress ?? data?.progress;
+  const displayed = forDisplay(observation, data?.runtime);
+  const progress = displayed && Object.hasOwn(displayed, 'progress') ? displayed.progress : data?.progress;
   const report_received = progress
     && (Number.isFinite(progress.reported_at_unix_ms) || typeof progress.recorded_project_revision === 'string')
     ? {
@@ -5088,13 +5088,12 @@ function createTeamBridge(opts) {
           // or its server-registered PG ULID; normalize to the route key for strict client validation.
           reply.result.data.project_id = input.project;
         }
-        // Present the same scoped progress in snapshots, legacy details and
-        // freshness. The Team service keeps the work-wide report for history.
+        // Use the same report for the detail, attribution and freshness clock.
         const data = reply.result.data;
         if (input.query.op === 'work.snapshot' && data.observation) {
-          data.observation = forCurrentClaim(data.observation);
+          data.observation = forDisplay(data.observation, data.runtime);
         } else if (input.query.op === 'work.observe') {
-          reply.result.data = forCurrentClaim(data);
+          reply.result.data = forDisplay(data);
         }
         const asOfClock = isPeriodUpdate ? (TEAM.demoOrganization ? 'read_at' : 'as_of') : null;
         const freshness = readFreshness(reply.result, now(), { asOfClock });

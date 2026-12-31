@@ -535,7 +535,8 @@ export function ProjectDependencies({ project }: { project: string }) {
       <div className="project-deps" data-testid="page-project-dependencies" data-view={activeView}>
         {viewsBar}
         {activeView === 'map' ? <ProjectMaps project={project} /> : null}
-        {activeView === 'details' ? <DependencyObservations key={project} project={project} /> : null}
+        {activeView === 'details' ? <DependencyObservations key={project} project={project}
+          overview={projectNameSource(nameModel, overview.data)} /> : null}
         {activeView === 'handoffs' ? (
           <ProjectHandoffsView
             project={project}
