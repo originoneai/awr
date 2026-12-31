@@ -182,8 +182,8 @@ pub(super) fn require_terminal_declarations(
 /// Bind advice to recorded admission without asserting that the executor stopped.
 pub(super) fn reporting_hint(run: &Row, policy: &ExecutionSettlementPolicy) -> Value {
     json!({
-        "when":"this admitted workspace run has actually stopped, its original claim remains current, and external publication has not begun",
-        "because":"caller_managed workspace settlement requires an explicit terminal declaration",
+        "when":"run stopped, original claim current, publication not started",
+        "because":"caller_managed settlement requires a report",
         "action":{
             "op":"execution.report",
             "workspace_settlement":{
@@ -195,7 +195,7 @@ pub(super) fn reporting_hint(run: &Row, policy: &ExecutionSettlementPolicy) -> V
                 "expected_lease_version":run.get::<_,i64>("claim_lease_version").to_string(),
                 "executor_stopped":null,"no_external_effects":null
             },
-            "note":"awr team execution report --help. Report all changes, imports and deletions. Measure the environment digest. Use baseline_transition only for Git imports. If the target moved, settle first. With permission, replay only in-scope changes in a clean workspace at the verified target after fresh admission. Outside-scope imports need review. Settle before push/publication, external review, shared-target merge or deployment. Then use separate delivery operations. Prior or unknown external effects from this run require recovery, so never declare no_external_effects=true for them. V1 requires a live lease. V2 allows unchanged-claim elapsed time, never execution after expiry. Success binds exact bytes. Replace both nulls with booleans. False or unknown keeps recovery."
+            "note":"Ordinary runs: awr team execution report --help. Report all changes, imports and deletions. Measure the environment digest. For Git imports via MCP/HTTP, diff imported_revision to workspace_after_revision. Include retained files in baseline_transition.contribution_paths. Empty merge_no_ff across commits needs matching local contribution_trees. If the target moved, settle first. With permission, replay only in-scope changes in a clean workspace at the verified target after fresh admission. Outside-scope imports need review. Settle before push/publication, external review, shared-target merge or deployment. Then use separate delivery operations. Prior or unknown external effects from this run require recovery, so never declare no_external_effects=true for them. V1 needs a live lease. V2 allows late reports on unchanged claims, never execution after expiry. Success binds exact bytes. State both booleans. False or unknown keeps recovery."
         },
         "recheck_on":"contract, epoch, claim, execution or effects change"
     })

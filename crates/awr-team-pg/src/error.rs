@@ -778,6 +778,35 @@ impl PgError {
         }))
     }
 
+    const BASELINE_CONTRIBUTION_UNCLEAR: &'static str = "baseline_contribution_unclear";
+
+    pub fn baseline_contribution_unclear() -> Self {
+        Self::Protocol(Self::BASELINE_CONTRIBUTION_UNCLEAR.into())
+    }
+
+    /// Only a fixed pre-write refusal may advise correcting this request.
+    pub fn baseline_contribution_diagnostic(&self) -> Option<serde_json::Value> {
+        if !matches!(self, Self::Protocol(message) if message == Self::BASELINE_CONTRIBUTION_UNCLEAR)
+        {
+            return None;
+        }
+        Some(serde_json::json!({
+            "code":"InvalidInput","reason":Self::BASELINE_CONTRIBUTION_UNCLEAR,
+            "message":"The declared Git contribution is incomplete or inconsistent. Nothing was recorded.",
+            "invalid_field":"/args/baseline_transition/contribution_paths",
+            "related_fields":["/args/baseline_transition/imported_revision","/args/baseline_transition/workspace_after_revision","/args/baseline_transition/contribution_trees"],
+            "constraint":"consistent_git_contribution",
+            "request_reserved":false,
+            "next_step":"Use the imported commit I and result commit A. Run git diff --name-only --no-renames -z I A -- locally with the actual IDs. Only on success, read all NUL-separated paths into contribution_paths, including retained files and deletions. For an empty merge_no_ff diff across commits, use git rev-parse 'I^{tree}' 'A^{tree}' with those IDs to supply matching contribution_trees.imported and contribution_trees.result. Keep all workspace effects in observed_paths. This refusal did not reserve the request_id.",
+            "action_guidance":{
+                "condition":"A successful workspace report has an unexplained empty merge contribution or conflicting paths, commits or tree IDs.",
+                "basis":"Identical commits have the same tree. Distinct commits can also have the same tree. Declared trees must match exactly when the path list is empty.",
+                "action":"Correct the report using the local Git objects. Do not guess tree IDs or rerun the merge.",
+                "recheck":"If execution, claim or lease changed, refresh execution.inspect before sending the corrected report. Existing authority and settlement checks apply."
+            }
+        }))
+    }
+
     const SETTLEMENT_DECLARATION_INCOMPLETE: &'static str = "settlement_declaration_incomplete";
 
     /// Definite pre-persistence refusal of a terminal execution.report under a caller-managed
@@ -798,6 +827,11 @@ impl PgError {
     /// Bounded refusal shared by HTTP and MCP. The field is allowlisted again so an unrelated
     /// Protocol error cannot echo input.
     pub fn settlement_declaration_incomplete_diagnostic(&self) -> Option<serde_json::Value> {
+        // An unclear contribution is also an incomplete settlement declaration.
+        // Keep its correction distinct from the missing-boolean diagnostic.
+        if let Some(diagnostic) = self.baseline_contribution_diagnostic() {
+            return Some(diagnostic);
+        }
         let Self::Protocol(message) = self else {
             return None;
         };

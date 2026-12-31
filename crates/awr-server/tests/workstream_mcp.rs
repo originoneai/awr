@@ -3144,6 +3144,12 @@ async fn previous_epoch_recovery_requires_explicit_review_over_http_and_replays_
 
 #[tokio::test]
 async fn baseline_transition_discovery_and_report_are_concise_and_transport_stable() {
+    for operation in ["fast_forward_only", "merge_no_ff"] {
+        baseline_report_over_transports(operation).await;
+    }
+}
+
+async fn baseline_report_over_transports(operation: &str) {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
     let mut contract: awr_team::WorkContract = serde_json::from_value(
@@ -3204,6 +3210,12 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
         transition_schema["properties"]["contribution_paths"]["uniqueItems"],
         true
     );
+    let trees = &transition_schema["properties"]["contribution_trees"];
+    assert_eq!(trees["additionalProperties"], false);
+    assert_eq!(trees["required"], json!(["imported", "result"]));
+    for field in ["imported", "result"] {
+        assert_eq!(trees["properties"][field]["type"], "string");
+    }
     assert!(fields.get("baseline_transition_provenance").is_none());
     assert!(
         fields["observed_paths"]["description"]
@@ -3277,9 +3289,9 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
         false,
     )
     .await;
-    let transition = json!({
+    let mut transition = json!({
         "kind":"caller_asserted_git_baseline_v1",
-        "operation":"fast_forward_only",
+        "operation":operation,
         "workspace_before_revision":{
             "resource":"local-repository:mcp-regression","format":"git_sha1","value":"1".repeat(40)},
         "imported_revision":{
@@ -3288,7 +3300,10 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
             "resource":"local-repository:mcp-regression","format":"git_sha1","value":"2".repeat(40)},
         "contribution_paths":[]
     });
-    let report = serde_json::to_value(command(
+    if operation == "merge_no_ff" {
+        transition["workspace_after_revision"]["value"] = json!("3".repeat(40));
+    }
+    let mut report = serde_json::to_value(command(
         &prepared(&client).await,
         "transition-report",
         "execution.report",
@@ -3311,31 +3326,37 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
         .as_object_mut()
         .unwrap()
         .remove("no_external_effects");
-    let refused = http()
-        .post(format!("{}/one/command", server.url))
-        .bearer_auth(A)
-        .json(&incomplete)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
-    let body = refused.json::<Value>().await.unwrap();
-    assert_eq!(body["code"], "InvalidInput");
+    let invalid_report = async |input: &Value| {
+        let refused = http()
+            .post(format!("{}/one/command", server.url))
+            .bearer_auth(A)
+            .json(input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body = refused.json::<Value>().await.unwrap();
+        assert_eq!(body["code"], "InvalidInput");
+        assert_eq!(body["request_reserved"], false);
+        assert!(!body.to_string().contains("mcp-workspace"));
+        assert_eq!(
+            call(&client, "awr_team_command", input.clone(), true).await,
+            body
+        );
+        body
+    };
+    let body = invalid_report(&incomplete).await;
     assert_eq!(body["reason"], "settlement_declaration_incomplete");
     assert_eq!(
         body["invalid_field"],
         "/args/workspace_settlement/no_external_effects"
     );
-    assert_eq!(body["request_reserved"], false);
     assert!(
         body["next_step"]
             .as_str()
             .unwrap()
             .contains("re-send with both declarations")
     );
-    assert!(!body.to_string().contains("mcp-workspace"));
-    let mcp_refused = call(&client, "awr_team_command", incomplete.clone(), true).await;
-    assert_eq!(mcp_refused, body);
     incomplete["args"]["workspace_settlement"]["executor_stopped"] = Value::Null;
     incomplete["args"]["workspace_settlement"]["no_external_effects"] = json!(true);
     let null_refused = call(&client, "awr_team_command", incomplete, true).await;
@@ -3343,6 +3364,37 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
         null_refused["invalid_field"],
         "/args/workspace_settlement/executor_stopped"
     );
+    if operation == "merge_no_ff" {
+        let before = command_state(&admin).await;
+        for different_trees in [false, true] {
+            if different_trees {
+                report["args"]["baseline_transition"]["contribution_trees"] =
+                    json!({"imported":"4".repeat(40),"result":"5".repeat(40)});
+            }
+            let body = invalid_report(&report).await;
+            assert_eq!(body["reason"], "baseline_contribution_unclear");
+            assert_eq!(
+                body["invalid_field"],
+                "/args/baseline_transition/contribution_paths"
+            );
+            let next = body["next_step"].as_str().unwrap();
+            assert!(next.contains("git diff --name-only --no-renames -z"));
+            assert!(next.contains("contribution_trees"));
+            let text = body.to_string();
+            for hidden in [
+                "mcp-regression",
+                "src/imported.rs",
+                &"3".repeat(40),
+                &"5".repeat(40),
+            ] {
+                assert!(!text.contains(hidden));
+            }
+            assert_eq!(command_state(&admin).await, before);
+        }
+        transition["contribution_trees"] =
+            json!({"imported":"4".repeat(40),"result":"4".repeat(40)});
+        report["args"]["baseline_transition"] = transition.clone();
+    }
     let still_running: String = admin
         .query_one(
             "SELECT state FROM awr_team.executions WHERE id=$1",
@@ -3385,6 +3437,10 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
     assert_eq!(replay["replayed"], true);
     let mut changed = report;
     changed["args"]["baseline_transition"]["contribution_paths"] = json!(["src/relabelled.rs"]);
+    changed["args"]["baseline_transition"]
+        .as_object_mut()
+        .unwrap()
+        .remove("contribution_trees");
     assert_eq!(
         call(&client, "awr_team_command", changed, true).await["code"],
         "IdempotencyConflict"

@@ -528,6 +528,14 @@ pub(super) async fn report(
     )
     .await?;
     let effects_settled = settled.is_some();
+    // Only a new, authorized success eligible for settlement can be refused
+    // here. Preserve replay and all unsettled reports used for recovery.
+    if effects_settled
+        && a.outcome == "succeeded"
+        && let Some(transition) = &a.baseline_transition
+    {
+        transition.require_clear_contribution()?;
+    }
     if !effects_settled && r.get::<_, i64>("execution_version") >= settlement::MAX_RECEIPT_VERSION {
         return Err(PgError::PreconditionsChanged);
     }

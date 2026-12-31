@@ -305,7 +305,13 @@ fn add_evidence_input_schema(command: &mut Value, query: &mut Value) {
     }
 }
 
+// Keep the full tool and the compact, description-free input contract in sync.
+const CONTRIBUTION_PATHS: &str = "Provenance only. Measure imported_revision to workspace_after_revision with git diff --name-only --no-renames -z. Read NUL-separated paths only on success. Include retained local changes even when this execution only imported files. Never subtract these paths from observed_paths.";
+const CONTRIBUTION_TREES: &str = "To settle a successful merge_no_ff with different imported and result commits and an empty contribution diff, supply both matching tree IDs. Use git rev-parse on each commit with ^{tree}. Never guess IDs or use commit IDs.";
+
 fn add_baseline_transition_schema(command: &mut Value) {
+    let tree = json!({"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$",
+        "not":{"pattern":"^0+$"}});
     let revision = json!({"type":"object","additionalProperties":false,
         "required":["resource","format","value"],"properties":{
             "resource":{"type":"string","minLength":1,"maxLength":1024,
@@ -333,7 +339,10 @@ fn add_baseline_transition_schema(command: &mut Value) {
             "imported_revision":revision,
             "workspace_after_revision":revision,
             "contribution_paths":{"type":"array","maxItems":128,"uniqueItems":true,"items":path,
-                "description":"Paths in the contribution diff from imported revision to result; may be empty. Provenance only: no path is subtracted from observed_paths."}
+                "description":CONTRIBUTION_PATHS},
+            "contribution_trees":{"type":"object","additionalProperties":false,
+                "description":CONTRIBUTION_TREES,"required":["imported","result"],
+                "properties":{"imported":tree,"result":tree}}
         }}));
 }
 
