@@ -424,15 +424,9 @@ async fn draft_input_refusal(client: &Client, server: &Server, input: &Value) ->
     denied
 }
 
-#[tokio::test]
-async fn planning_workspace_verification_retry_preserves_dependencies_on_http_and_mcp() {
+fn import_plan(request_id: &str) -> Value {
     use awr_team::{ExecutionSettlementMode, ExecutionSettlementPolicy as Policy};
 
-    let (_guard, admin, _db, store) = setup().await;
-    enable_writes(&admin).await;
-    admin.batch_execute("UPDATE awr_team.project_memberships SET role='maintainer',membership_version=membership_version+1 WHERE actor_id='agent'").await.unwrap();
-    let server = start(store).await;
-    let client = connect(&server, A).await;
     let mut source = draft("IMPORT-SOURCE");
     source.workstream = Some("alpha".into());
     source.completion_policy = Policy::SIMULATED_MEMBER_COMPLETION_POLICY.into();
@@ -453,10 +447,113 @@ async fn planning_workspace_verification_retry_preserves_dependencies_on_http_an
         source.work_id.clone(),
         awr_team::DependencyAcceptanceMode::SimulatedMemberIndependent,
     )]));
-    let mut input = json!({
-        "protocol_version":1,"request_id":"check-retry","mode":"create",
+    json!({
+        "protocol_version":1,"request_id":request_id,"mode":"create",
         "changes":[{"op":"create_task","after":source},{"op":"create_task","after":report}]
+    })
+}
+
+async fn assert_no_draft_or_reservation(admin: &tokio_postgres::Client, request_id: &str) {
+    let counts = admin
+        .query_one(
+            "SELECT (SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id=$1),
+                (SELECT count(*) FROM awr_team.planning_candidates)",
+            &[&request_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.get::<_, i64>(0), 0);
+    assert_eq!(counts.get::<_, i64>(1), 0);
+}
+
+fn assert_import_report_preview(preview: &Value, input: &Value) {
+    let diffs = preview["diff"]["field_diffs"].as_array().unwrap();
+    for field in [
+        "goals",
+        "completion_policy",
+        "required_dependencies",
+        "dependency_acceptance",
+        "verification_requirements",
+    ] {
+        assert!(
+            diffs.iter().any(|diff| diff["work_key"] == "IMPORT-REPORT"
+                && diff["field"] == field
+                && diff["after"] == input["changes"][1]["after"][field]),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn planning_policy_retry_keeps_simulated_task_review_and_dependencies_on_http_and_mcp() {
+    let (_guard, admin, _db, store) = setup().await;
+    enable_writes(&admin).await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='maintainer',
+             membership_version=membership_version+1 WHERE actor_id='agent'",
+        )
+        .await
+        .unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    let mut input = import_plan("policy-retry");
+    input["changes"][1]["after"]["verification_requirements"] = json!(["Compare report totals"]);
+    input["self_approve_policy"] = json!({
+        "allow_self_approve_ordinary":false,
+        "delivery_completion_policy":input["changes"][1]["after"]["completion_policy"]
     });
+    let denied = draft_input_refusal(&client, &server, &input).await;
+    assert_eq!(denied["constraint"], "task_policy_outside_plan");
+    assert_eq!(
+        denied["invalid_field"],
+        "/self_approve_policy/delivery_completion_policy"
+    );
+    assert!(
+        denied["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("independent_review")
+    );
+    assert_no_draft_or_reservation(&admin, "policy-retry").await;
+
+    input["self_approve_policy"]["delivery_completion_policy"] = json!("independent_review");
+    let created = call(&client, "awr_team_planning_draft", input.clone(), false).await;
+    let replay = http()
+        .post(format!("{}/one/planning/draft", server.url))
+        .bearer_auth(A)
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::OK);
+    let replay = replay.json::<Value>().await.unwrap();
+    assert_eq!(replay["already_recorded"], true);
+    assert_eq!(replay["result"], created["result"]);
+    let preview = call(
+        &client,
+        "awr_team_planning_preview",
+        json!({"protocol_version":1,"candidate_id":created["result"]["candidate_id"]}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        preview["diff"]["candidate_digest"],
+        created["result"]["candidate_digest"]
+    );
+    assert_eq!(preview["self_approve_policy"], input["self_approve_policy"]);
+    assert_import_report_preview(&preview, &input);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn planning_workspace_verification_retry_preserves_dependencies_on_http_and_mcp() {
+    let (_guard, admin, _db, store) = setup().await;
+    enable_writes(&admin).await;
+    admin.batch_execute("UPDATE awr_team.project_memberships SET role='maintainer',membership_version=membership_version+1 WHERE actor_id='agent'").await.unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    let mut input = import_plan("check-retry");
     for checks in [None, Some(json!([])), Some(json!(["private check", "  "]))] {
         let mut invalid = input.clone();
         if let Some(checks) = checks {
@@ -494,12 +591,7 @@ async fn planning_workspace_verification_retry_preserves_dependencies_on_http_an
             .contains(&json!("/project_goal_keys"))
     );
     assert!(!denied.to_string().contains("internal-reconciliation"));
-    let counts = admin.query_one(
-        "SELECT (SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id='check-retry'),
-                (SELECT count(*) FROM awr_team.planning_candidates)", &[],
-    ).await.unwrap();
-    assert_eq!(counts.get::<_, i64>(0), 0);
-    assert_eq!(counts.get::<_, i64>(1), 0);
+    assert_no_draft_or_reservation(&admin, "check-retry").await;
 
     input["project_goal_keys"] = json!(["delivery", "internal-reconciliation"]);
     let created = call(&client, "awr_team_planning_draft", input.clone(), false).await;
@@ -514,20 +606,7 @@ async fn planning_workspace_verification_retry_preserves_dependencies_on_http_an
         false,
     )
     .await;
-    let diffs = preview["diff"]["field_diffs"].as_array().unwrap();
-    for field in [
-        "goals",
-        "required_dependencies",
-        "dependency_acceptance",
-        "verification_requirements",
-    ] {
-        assert!(
-            diffs.iter().any(|diff| diff["work_key"] == "IMPORT-REPORT"
-                && diff["field"] == field
-                && diff["after"] == input["changes"][1]["after"][field]),
-            "{field}"
-        );
-    }
+    assert_import_report_preview(&preview, &input);
     let other = connect(&server, B).await;
     let denied = call(&other, "awr_team_planning_preview", selector, true).await;
     assert_eq!(denied["code"], "Forbidden");

@@ -78,7 +78,7 @@ pub(super) fn add(schema: &mut Value) {
         "examples":[awr_team::OrdinaryPlanningSelfApprovePolicy::independent_approval()],
         "properties":{
             "allow_self_approve_ordinary":{"type":"boolean"},
-            "delivery_completion_policy":{"type":"string","description":"Project review, separate from task completion_policy."}
+            "delivery_completion_policy":{"type":"string","description":"Use independent_review here. Set simulated review only on tasks."}
         },"description":"Optional on creation. Writers lacking approval rights need another approver. Preview shows the policy."
     });
 }

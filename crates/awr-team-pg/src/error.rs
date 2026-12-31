@@ -328,6 +328,10 @@ impl PgError {
         Self::Protocol("planning_input/scope_paths/bounds".into())
     }
 
+    pub(crate) fn planning_task_policy_misplaced() -> Self {
+        Self::Protocol("planning_input/self_approve_policy/task_policy".into())
+    }
+
     /// `mode` edit changes a draft candidate that already exists, so it needs that candidate's id.
     pub(crate) fn planning_draft_candidate_required() -> Self {
         Self::Protocol("planning_input/candidate_id/required_for_edit".into())
@@ -413,6 +417,17 @@ impl PgError {
                 diagnostic["next_step"] = "Check after.goals against the project. Include existing project goal keys in project_goal_keys when creating the draft. Edits use the original draft's goal keys. Preserve dependencies and review the corrected plan before approval.".into();
             }
             return Some(diagnostic);
+        }
+        if matches!(self, Self::Protocol(message) if message == "planning_input/self_approve_policy/task_policy")
+        {
+            return Some(serde_json::json!({
+                "code": "InvalidInput",
+                "message": "Simulated member review applies to individual tasks only.",
+                "invalid_field": "/self_approve_policy/delivery_completion_policy",
+                "constraint": "task_policy_outside_plan",
+                "request_reserved": false,
+                "next_step": "Set only self_approve_policy.delivery_completion_policy to independent_review and retry this unused request. Keep allow_self_approve_ordinary, each task's completion_policy and all dependencies unchanged."
+            }));
         }
         if matches!(self, Self::Protocol(message) if message == "planning_input/scope_paths/bounds")
         {

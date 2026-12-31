@@ -1544,6 +1544,124 @@ fn assert_candidate_exists_refusal(
     );
 }
 
+fn plan_with_misplaced_task_policy(request: &str, candidate: &str) -> PlanningDraftRequest {
+    use awr_team::{ExecutionSettlementMode, ExecutionSettlementPolicy};
+    let mut req = create_with_candidate(request, candidate, "REPORT");
+    let task = &mut req.changes[0].after;
+    task.completion_policy = ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY.into();
+    task.execution_settlement = Some(ExecutionSettlementPolicy {
+        mode: ExecutionSettlementMode::IndependentWorkspaceV1,
+        workspace_id: "report-workspace".into(),
+    });
+    task.verification_requirements = Some(vec!["Check report totals".into()]);
+    req.self_approve_policy = Some(OrdinaryPlanningSelfApprovePolicy {
+        delivery_completion_policy: task.completion_policy.clone(),
+        ..OrdinaryPlanningSelfApprovePolicy::independent_approval()
+    });
+    req
+}
+
+#[tokio::test]
+async fn misplaced_task_policy_refuses_before_reservation_and_corrected_retries_create_once() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let req = plan_with_misplaced_task_policy("correct-policy", "report-plan");
+    let mut counts = planning_write_counts(&admin).await;
+    let denied = store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap_err();
+    let diagnostic = denied.planning_input_diagnostic().unwrap();
+    assert_eq!(diagnostic["code"], "InvalidInput");
+    assert_eq!(
+        diagnostic["invalid_field"],
+        "/self_approve_policy/delivery_completion_policy"
+    );
+    assert_eq!(diagnostic["request_reserved"], false);
+    assert_eq!(planning_write_counts(&admin).await, counts);
+
+    let mut corrected = req.clone();
+    corrected.self_approve_policy = Some(OrdinaryPlanningSelfApprovePolicy::independent_approval());
+    let (left, right) = tokio::join!(
+        store.planning_draft(TENANT, PROJECT, A, &corrected),
+        store.planning_draft(TENANT, PROJECT, A, &corrected),
+    );
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_ne!(
+        left["already_recorded"].as_bool().unwrap(),
+        right["already_recorded"].as_bool().unwrap()
+    );
+    assert_eq!(left["result"], right["result"]);
+    let saved = candidate_row(&admin, "report-plan").await;
+    assert_eq!(
+        saved["candidate_digest"],
+        left["result"]["candidate_digest"]
+    );
+    assert_eq!(
+        saved["self_approve_policy_json"],
+        json!(corrected.self_approve_policy)
+    );
+    assert_eq!(saved["changes_json"], json!(req.changes));
+    // One candidate, revision, receipt and audit. No extra project event.
+    for count in &mut counts[..4] {
+        *count += 1;
+    }
+    assert_eq!(planning_write_counts(&admin).await, counts);
+    assert!(matches!(
+        store.planning_draft(TENANT, PROJECT, A, &req).await,
+        Err(PgError::IdempotencyConflict)
+    ));
+}
+
+#[tokio::test]
+async fn legacy_plan_policy_allows_only_the_original_creation_to_resume() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let mut req = plan_with_misplaced_task_policy("recover-plan", "legacy-plan");
+    // Seed the previously supported creation through the domain API, before any command receipt.
+    let legacy = DraftCandidateCreate {
+        changes: req.changes.clone(),
+        suggestion_ids: req.suggestion_ids.clone(),
+        allowed_spec_roots: req.allowed_spec_roots.clone(),
+        project_goal_keys: req.project_goal_keys.clone(),
+        self_approve_policy: req.self_approve_policy.clone(),
+        author_person_id: req.author_person_id.clone(),
+        predetermined_candidate_id: req.candidate_id.clone(),
+    };
+    store
+        .create_planning_candidate(TENANT, PROJECT, A, &legacy)
+        .await
+        .unwrap();
+    let before = candidate_row(&admin, "legacy-plan").await;
+    let resumed = store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    assert_eq!(resumed["result"]["resumed"], true);
+    assert_eq!(
+        resumed["result"]["candidate_digest"],
+        before["candidate_digest"]
+    );
+    assert_eq!(
+        resumed["result"]["self_approve_policy"],
+        json!(req.self_approve_policy)
+    );
+    assert_eq!(candidate_row(&admin, "legacy-plan").await, before);
+
+    let counts = planning_write_counts(&admin).await;
+    req.request_id = "replace-plan-policy".into();
+    req.self_approve_policy = Some(OrdinaryPlanningSelfApprovePolicy::independent_approval());
+    let err = store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap_err();
+    assert_candidate_exists_refusal(&err, &before, "legacy-plan", json!(["self_approve_policy"]));
+    assert_eq!(planning_write_counts(&admin).await, counts);
+    assert_eq!(candidate_row(&admin, "legacy-plan").await, before);
+}
+
 #[tokio::test]
 async fn create_reusing_a_candidate_id_with_different_changes_is_refused_before_any_write() {
     let (_g, admin, db, _read) = setup().await;
