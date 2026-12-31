@@ -2,8 +2,10 @@ import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { readsAsName } from '../core/observation';
 import { readableReviewReason, readableWaitText } from '../core/observation/readable';
+import { blockingReturnSummary, currentReview } from '../core/observation/review';
 import { waitPartyLabel } from '../core/observation/wait-party';
 import { followUp } from '../core/overview/execution';
+import { latestCurrentReview } from '../core/overview/review';
 import type { DerivedTaskStatus, DerivedWait, OverviewInput } from '../core/overview';
 import { asArray, asObject } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
@@ -28,88 +30,19 @@ export interface TaskFocusFacts {
   loading: boolean;
 }
 
-function extractFindingText(finding: Record<string, unknown>, language: string): string | null {
-  const counterexample = asObject(finding.counterexample);
-  for (const candidate of [
-    finding.summary,
-    finding.description,
-    finding.message,
-    finding.reason,
-    finding.title,
-    counterexample?.then,
-  ]) {
-    const text = readableReviewReason(candidate, language);
-    if (text) return text;
-  }
-  return null;
-}
-
-/** Extract the latest blocking finding or rejection explanation for a returned task. */
+/** Use only the decision and open restrictions from the current return. */
 export function extractBlockingReturnReason(
   reviewPayload: unknown,
   snapshot: WorkSnapshotData,
   language: string,
+  roundId = snapshot.observation?.collaboration?.review?.id ?? null,
 ): string | null {
-  const payload = asObject(reviewPayload);
-  const review = asObject(payload?.review) ?? payload;
-  const current = snapshot.observation?.collaboration?.review;
-  const submission = asObject(review?.submission);
-  if (current?.current_candidate === false || (current?.state && current.state !== 'rejected')
-    || (review?.state && review.state !== 'rejected')
-    || (submission?.delivery_required !== false && submission?.candidate_current === false)
-    || (current?.id && review && review.round_id !== current.id)
-    || (review && snapshot.work_id && review.work_id !== snapshot.work_id)
-    || asObject(review?.evidence_provenance)?.review_contract_matches_current === false) return null;
-
-  const findings = asArray(review?.findings)
-    .map(asObject)
-    .filter((item): item is Record<string, unknown> => item !== null);
-
-  const isBlocking = (item: Record<string, unknown>) => {
-    const severity = typeof item.severity === 'string' ? item.severity.trim().toLowerCase() : '';
-    return severity === 'blocking' || severity === 'critical' || severity === 'blocker' || item.blocking === true;
-  };
-  const isOpen = (item: Record<string, unknown>) => {
-    const state = typeof item.state === 'string' ? item.state.trim().toLowerCase() : '';
-    return state !== 'resolved' && state !== 'closed' && state !== 'dismissed';
-  };
-
-  for (let idx = findings.length - 1; idx >= 0; idx -= 1) {
-    const finding = findings[idx];
-    if (!isBlocking(finding) || !isOpen(finding)) continue;
-    const text = extractFindingText(finding, language);
-    if (text) return text;
-  }
-
-  const decisions = asArray(review?.decisions)
-    .map(asObject)
-    .filter((item): item is Record<string, unknown> => item !== null);
-  for (let idx = decisions.length - 1; idx >= 0; idx -= 1) {
-    const decision = decisions[idx];
-    const verdict = typeof decision.decision === 'string' ? decision.decision.trim().toLowerCase() : '';
-    if (!['reject', 'rejected', 'return', 'returned', 'changes_requested', 'request_changes'].includes(verdict)) {
-      continue;
-    }
-    for (const candidate of [decision.reason, decision.summary, decision.comment]) {
-      const text = readableReviewReason(candidate, language);
-      if (text) return text;
-    }
-  }
-
-  const snapshotReview = asObject(current);
-  if (snapshotReview) {
-    for (const candidate of [
-      snapshotReview.return_reason,
-      snapshotReview.blocking_reason,
-      snapshotReview.reason,
-      snapshotReview.summary,
-    ]) {
-      const text = readableReviewReason(candidate, language);
-      if (text) return text;
-    }
-  }
-
-  return null;
+  const review = asObject(asObject(reviewPayload)?.review);
+  if (!review || review.state !== 'rejected' || !currentReview(review, snapshot, roundId)) return null;
+  const decisions = asArray(review.decisions);
+  const decision = decisions.length === 1 ? asObject(decisions[0]) : null;
+  if (decision?.decision !== 'reject') return null;
+  return blockingReturnSummary(review, language) ?? readableReviewReason(decision.reason, language);
 }
 
 function currentWait(wait: DerivedWait, input: OverviewInput, snapshot: WorkSnapshotData) {
@@ -143,12 +76,9 @@ export function TaskFocus({ facts, input, snapshot, project }: {
     snapshot.runtime?.state, snapshot.observation?.runtime?.state].some((value) =>
     ['cancelled', 'canceled', 'archived', 'retired', 'completed', 'done', 'verified'].includes(value ?? ''));
   const returned = status === 'returned';
-  const latestRejectedRoundId = input?.reviewRounds.coverage !== 'unread'
-    ? input?.reviewRounds.items
-      .filter((round) => round.taskId === snapshot.work_id && round.state === 'rejected')
-      .sort((left, right) => (right.roundIndex ?? 0) - (left.roundIndex ?? 0))[0]?.id ?? null
-    : null;
-  const returnedRoundId = snapshot.observation?.collaboration?.review?.id ?? latestRejectedRoundId;
+  const latest = input?.reviewRounds && snapshot.work_id ? latestCurrentReview(input.reviewRounds, snapshot.work_id) : null;
+  const returnedRoundId = snapshot.observation?.collaboration?.review?.id
+    ?? (latest?.state === 'rejected' ? latest.id : null);
   const returnReviewQuery = useQuery({
     ...outcomeQueryOptions(
       project,
@@ -159,12 +89,8 @@ export function TaskFocus({ facts, input, snapshot, project }: {
     ),
     retry: false,
   });
-  const returnReason = returned && !closed && !unavailable
-    ? extractBlockingReturnReason(
-      returnReviewQuery.isSuccess ? returnReviewQuery.data.result.data : undefined,
-      snapshot,
-      i18n.language,
-    )
+  const returnReason = returned && !closed && !unavailable && !revoked && returnReviewQuery.isSuccess
+    ? extractBlockingReturnReason(returnReviewQuery.data.result.data, snapshot, i18n.language, returnedRoundId)
     : null;
   const items = facts.waits.flatMap((wait) => {
     if (closed || !input || unavailable || wait.task.id !== snapshot.work_id || wait.task.projectId !== project) return [];

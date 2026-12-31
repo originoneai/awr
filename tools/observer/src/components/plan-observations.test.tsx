@@ -89,6 +89,84 @@ describe('plan observation product views', () => {
     ]));
   });
 
+  it.each(['zh-CN', 'en-US'])('shows the recorded approver and decision time once, with no identity fallback in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const zh = language === 'zh-CN';
+    const decision = AT - 120_000;
+    const approvals = [
+      recorded({ display_name: 'Kai', self_approved: false, at_unix_ms: decision }),
+      recorded({ display_name: null, self_approved: false }),
+      recorded({ display_name: 'client[secret]=synthetic-approver', self_approved: false }),
+      recorded({ display_name: 'reviewer', self_approved: false }),
+      absent('not_approved'),
+    ];
+    const { container, calls } = mount((q) => response(q.op === 'sources.inspect' ? documents() : {
+      items: approvals.map((approval, index) => candidate({ candidate_id: 'proposal-' + index, approval,
+        state: approval.value ? 'approved' : 'drafting', publication: absent('not_published') })),
+      total: approvals.length, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    const panel = screen.getByTestId('plan-changes');
+    const name = zh ? 'Kai 批准' : 'Approved by Kai';
+    await within(panel).findByText(name + ' · ' + formatUnixMs(decision, language));
+    expect(panel.textContent?.split('Kai')).toHaveLength(2);
+    expect(panel.textContent).toContain(zh ? 'Maya 提出' : 'Proposed by Maya');
+    const unknown = zh ? '批准人姓名不可用' : 'Approver name unavailable';
+    expect(panel.textContent?.split(unknown)).toHaveLength(4);
+    const pending = within(panel).getByText(zh ? '等待复核' : 'Awaiting review').closest('li');
+    expect(pending?.textContent).not.toMatch(/批准|Approved|Approver/);
+    expect(container.innerHTML).not.toMatch(/synthetic-approver|reviewer|client\[secret\]/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it.each(['zh-CN', 'en-US'])('uses recorded draft participation regardless of matching or missing names in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const approvals = [
+      { display_name: 'Maya', self_approved: true },
+      { display_name: 'Kai', self_approved: true },
+      { display_name: null, self_approved: true },
+      { display_name: 'client[secret]=hidden-name', self_approved: true },
+      { display_name: 'Maya', self_approved: false },
+    ];
+    mount((q) => response(q.op === 'sources.inspect' ? documents() : {
+      items: approvals.map((approval, index) => candidate({
+        candidate_id: 'change-' + index, approval: recorded(approval),
+        publication: recorded({ source_writeback_pending: false }),
+        activation: recorded({ activated_snapshot_id: INTERNAL, matches_current_snapshot: true }),
+      })),
+      total: approvals.length, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    const panel = screen.getByTestId('plan-changes');
+    const rows = await within(panel).findAllByRole('listitem');
+    const self = language === 'zh-CN' ? '参与起草者自行批准' : 'Self-approved by a draft contributor';
+    const unavailable = i18n.t('plan.changes.approverUnknown');
+    const stamp = formatUnixMs(AT, language);
+    expect(rows).toHaveLength(approvals.length);
+    for (const [index, label] of ['Maya', 'Kai', unavailable, unavailable].entries()) {
+      expect(rows[index].textContent).toContain(self + ' · ' + label + ' · ' + stamp);
+    }
+    expect(rows[4].textContent).not.toContain(self);
+    expect(rows[4].textContent).toContain(i18n.t('plan.changes.approvedBy', { name: 'Maya' }));
+    expect(panel.innerHTML).not.toMatch(new RegExp(INTERNAL + '|hidden-name|reviewer'));
+  });
+
+  it.each(['zh-CN', 'en-US'])('counts hidden requirements on each side without leaking them in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const protectedValues = Array.from({ length: 4 }, (_, i) => 'payload={"token":"synthetic-detail-' + i + '"}');
+    const fields = [{ field: 'acceptance', before: { value: ['Review orders', ...protectedValues.slice(0, 2)] },
+      after: { value: [protectedValues[0], 'Review signed orders', ...protectedValues.slice(1)] } }];
+    const { container } = mount((q) => response(q.op === 'sources.inspect' ? documents() : {
+      items: [candidate({ current_diff: { counts: { added: 0, changed: 1, removed: 0, unchanged: 0 }, items: [{ work_id: INTERNAL,
+        title: 'Prepare orders', kind: 'changed', fields }] } })],
+      total: 1, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    await screen.findByText('Prepare orders');
+    const panel = screen.getByTestId('plan-changes');
+    expect(panel.textContent).toContain('Review orders · ' + i18n.t('plan.changes.hiddenItems', { count: 2 }));
+    expect(panel.textContent).toContain('Review signed orders · ' + i18n.t('plan.changes.hiddenItems', { count: 4 }));
+    expect(panel.textContent).not.toMatch(/详细内容暂时无法显示|Details are currently unavailable/);
+    expect(container.innerHTML).not.toMatch(/synthetic-detail-|payload|token/);
+  });
+
   it('uses whole-collection readiness across pages and restarts from the first page on refresh', async () => {
     const user = userEvent.setup();
     const { calls } = mount((q) => response(q.op === 'sources.inspect' ? documents({
