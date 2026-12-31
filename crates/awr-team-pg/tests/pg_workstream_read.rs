@@ -1623,7 +1623,17 @@ async fn work_snapshot_preserves_context_hash_scope_and_total_byte_budget() {
         .as_object_mut()
         .unwrap()
         .remove("acceptance_evidence");
-    assert_eq!(original, prepared["data"]);
+    // Finding selectors belong to the preparation action, not the observation.
+    assert!(original.get("finding_references").is_none());
+    let mut context = prepared["data"].clone();
+    let selectors = context
+        .as_object_mut()
+        .unwrap()
+        .remove("finding_references")
+        .unwrap();
+    assert!(selectors["acceptance"].is_array());
+    assert!(selectors["hard_rules"].is_array());
+    assert_eq!(original, context);
     assert!(!snapshot.to_string().contains("PRIVATE"));
     let caps = store
         .query(TENANT, PROJECT, A, query("capabilities"))

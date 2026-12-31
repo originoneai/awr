@@ -245,7 +245,7 @@ impl PgError {
     }
 
     pub(crate) fn review_finding_reference(index: usize, field: &'static str) -> Self {
-        if index >= 32 || !matches!(field, "criterion" | "rule") {
+        if index >= 32 || !matches!(field, "criterion" | "rule" | "criterion_ref" | "rule_ref") {
             return Self::invalid_command_fields();
         }
         Self::Protocol(format!(
@@ -292,8 +292,11 @@ impl PgError {
             }
             ("findings", "criterion/contract_reference") => ("criterion", "acceptance"),
             ("findings", "rule/contract_reference") => ("rule", "hard_rules"),
+            ("findings", "criterion_ref/contract_reference") => ("criterion_ref", "acceptance"),
+            ("findings", "rule_ref/contract_reference") => ("rule_ref", "hard_rules"),
             _ => return None,
         };
+        let text_field = field.strip_suffix("_ref").unwrap_or(field);
         Some(serde_json::json!({
             "code":"InvalidInput",
             "message":"finding reference must match one current contract entry exactly",
@@ -301,9 +304,9 @@ impl PgError {
             "constraint":"exact_current_contract_reference",
             "request_reserved":false,
             "action_guidance":{
-                "when":"A review finding names a criterion or hard rule absent from the current contract.",
-                "because":"Severity is derived from an exact contract reference, not a paraphrase or a combination of entries.",
-                "action":format!("Read this work with work.prepare and copy one complete data.published_contract.{source} entry exactly into {field}. Put explanation or additional references in summary/counterexample; keep the counterexample and applicable re-review scope."),
+                "when":"A finding has an unknown or stale reference, cites inexact text, or supplies both forms.",
+                "because":"Severity requires one exact current contract entry for each cited field.",
+                "action":format!("Read work.prepare. Select the matching data.finding_references.{source} value for {text_field}_ref or use one complete data.published_contract.{source} entry verbatim in {text_field}. Send only one form. Keep the explanation in summary, the counterexample and any re-review scope."),
                 "recheck_on":"After correcting the finding; refresh if the contract or round changed. Review authority and independence still apply."
             }
         }))

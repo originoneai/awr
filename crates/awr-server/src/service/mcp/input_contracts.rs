@@ -287,7 +287,7 @@ fn intersect_closed_args(root: &Value, branch: &Value) -> Option<Value> {
     Some(branch)
 }
 
-fn remove_descriptions(value: &mut Value) {
+pub(super) fn remove_descriptions(value: &mut Value) {
     match value {
         Value::Object(object) => {
             object.remove("description");
@@ -591,6 +591,37 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "fields":["evidence_id"],"source":"successful evidence submission receipt",
             "pointer":"/receipt/data/evidence_id",
             "freshness":"Use the primary evidence under review, then refresh the session version. Do not resend the evidence payload as review args. Evidence from the executor of a workspace-settled execution is refused here, with the failing reasons, unless its declared output digest and stored artifact sha256 both equal the output the execution reported."
+        }));
+    }
+    if matches!(op, "review.accept" | "review.return" | "review.decide") {
+        sources.push(json!({
+            "fields":["findings[].criterion_ref","findings[].rule_ref"],
+            "read_op":"work.prepare",
+            "pointers":{
+                "criterion_ref":"/data/finding_references/acceptance/*",
+                "rule_ref":"/data/finding_references/hard_rules/*"
+            },
+            "freshness":"Use a non-null reference at the same index as the matching data.published_contract entry in this response. Refresh after changes. Otherwise quote one exact entry of at most 2048 UTF-8 bytes in criterion or rule. Never send both forms for the same field. Explain the issue in summary and counterexample."
+        }));
+    }
+    if matches!(
+        op,
+        "execution.report"
+            | "evidence.submit"
+            | "delivery.evidence.submit"
+            | "review.open"
+            | "delivery.submit_and_request_review"
+    ) {
+        let fields = match op {
+            "execution.report" => json!(["output_digest"]),
+            "evidence.submit" | "delivery.evidence.submit" => {
+                json!(["artifact_text or artifact_hex"])
+            }
+            _ => json!(["evidence_id"]),
+        };
+        sources.push(json!({
+            "fields":fields,
+            "source":"For Git review, ensure the independent reviewer can obtain the exact commit from an authorized source or a safe, verifiable bundle. A local SHA alone cannot supply the object. Never send credentials or update the shared target to make a review possible."
         }));
     }
     if tool == "awr_team_query" && op == "claim.inspect" {
@@ -1687,7 +1718,56 @@ mod tests {
     }
 
     #[test]
+    fn decision_inputs_select_current_entries_without_transcribing_them() {
+        for op in ["review.accept", "review.return", "review.decide"] {
+            let value = contract("awr_team_command", op);
+            let item = &value["schema"]["properties"]["args"]["properties"]["findings"]["items"];
+            let source = value["value_sources"]["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["pointers"].get("criterion_ref").is_some())
+                .unwrap();
+            assert_eq!(source["read_op"], "work.prepare");
+            for (field, entries, prefix) in [
+                ("criterion", "acceptance", "a"),
+                ("rule", "hard_rules", "r"),
+            ] {
+                let key = format!("{field}_ref");
+                assert_eq!(
+                    source["pointers"][&key],
+                    format!("/data/finding_references/{entries}/*")
+                );
+                assert_eq!(
+                    item["properties"][&key]["pattern"],
+                    format!("^{prefix}-[0-9a-f]{{16}}$")
+                );
+                assert!(
+                    item["not"]["anyOf"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!({"required":[field,key]}))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn evidence_and_review_contracts_state_the_digest_binding_rule() {
+        for op in [
+            "execution.report",
+            "evidence.submit",
+            "delivery.evidence.submit",
+            "review.open",
+            "delivery.submit_and_request_review",
+        ] {
+            let sources = contract("awr_team_command", op)["value_sources"].to_string();
+            assert!(
+                sources.contains("obtain the exact commit")
+                    && sources.contains("Never send credentials"),
+                "{op}"
+            );
+        }
         for op in ["evidence.submit", "delivery.evidence.submit"] {
             let sources = contract("awr_team_command", op)["value_sources"].to_string();
             assert!(

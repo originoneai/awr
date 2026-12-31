@@ -45,7 +45,7 @@ afterEach(async () => {
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
 });
 
-function renderReport({ reason = 'Check the order number before refunding', receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false, fiveFacts }: {
+function renderReport({ reason = 'Check the order number before refunding', receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false, fiveFacts, reviewRecord }: {
   reason?: string;
   receiptRound?: string;
   requestedRound?: string | null;
@@ -53,6 +53,7 @@ function renderReport({ reason = 'Check the order number before refunding', rece
   oldContract?: boolean;
   truncated?: boolean;
   fiveFacts?: Record<string, unknown>;
+  reviewRecord?: Record<string, unknown>;
 } = {}) {
   const calls: Array<{ op: string; work_id: string; review_round_id?: string }> = [];
   const decision = {
@@ -80,7 +81,7 @@ function renderReport({ reason = 'Check the order number before refunding', rece
         return data({ review: {
           ...binding, work_id: WORK.key, round_id: query.review_round_id, state: 'approved',
           evidence_provenance: { review_contract_matches_current: !oldContract },
-          submission: { delivery_required: false }, decisions: [decision],
+          submission: { delivery_required: false }, decisions: [decision], ...reviewRecord,
         } });
       case 'completion.inspect':
         return data({ five_facts: fiveFacts, runtime_state: runtime.state, selected_completion_id: runtime.selected_completion_id,
@@ -250,6 +251,47 @@ describe('task delivery evidence', () => {
     const decision = await screen.findByTestId('review-decision');
     expect(decision.textContent).toContain('模拟成员复核');
     expect(decision.textContent).not.toMatch(/POST|exports|EACCES|Order check failed/);
+  });
+
+  it('keeps the restriction when safely translating a filter in a review reason', async () => {
+    renderReport({ requestedRound: 'current', reason: '筛选 ?status=pending 后仍有已取消订单。核实前请暂停退款。' });
+    expect((await screen.findByTestId('review-decision')).textContent)
+      .toContain('筛选 状态 pending 后仍有已取消订单。核实前请暂停退款。');
+  });
+
+  const returnSummary = 'Do not ship until the address has been confirmed';
+  function renderReturn(change = {}) {
+    const finding = { finding_key: 'check-address', round: 2, severity: 'blocking', disposition: 'returns_work',
+      state: 'open', recorded_by: 'auditor', summary: returnSummary, ...change };
+    return renderReport({ requestedRound: 'current', reviewRecord: {
+      round_index: 2, state: 'rejected',
+      decisions: [{ decision_id: 'private-decision', decision: 'reject', reviewer_actor_id: 'auditor',
+        approval_basis: 'simulated_member_independent_review', independence_kind: 'simulated_member_independent',
+        reason: 'Do not ship. POST /api/shipping failed with EACCES.' }],
+      findings: { findings: [
+        { ...finding, finding_key: 'old', round: 1, recorded_by: 'other', summary: 'Earlier issue' },
+        finding,
+      ], open_blocking: ['old', 'check-address'] },
+    } });
+  }
+
+  it.each(['zh-CN', 'en-US'])('keeps the full blocking summary from the selected return in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    renderReturn();
+    const decision = await screen.findByTestId('review-decision');
+    expect(decision.textContent).toContain(returnSummary);
+    expect(decision.textContent).not.toMatch(/Earlier issue|Other reviewer|POST|EACCES|auditor|check-address/);
+  });
+
+  it.each([
+    { round: 1 }, { recorded_by: 'other' }, { severity: 'non_blocking' }, { disposition: 'deferred' },
+    { state: 'resolved' }, { finding_key: 'absent' }, { summary: 'Do not ship. POST /api/shipping failed.' },
+    { summary: 'Do not ship. payload={"token":"synthetic-value"}' },
+  ])('withholds mismatched or unsafe findings %o', async (change) => {
+    renderReturn(change);
+    const decision = await screen.findByTestId('review-decision');
+    expect(decision.textContent).toContain(i18n.t('outcomeReviews.states.rejected'));
+    expect(decision.innerHTML).not.toMatch(/Do not ship|Other reviewer|Earlier issue|POST|EACCES|payload|synthetic-value/);
   });
 
   it('opens only the selected historical round, then reads the current round for progress', async () => {

@@ -8,7 +8,7 @@ use awr_core::{Counterexample, DeliveryTier, Risk};
 use awr_team::{JudgedFinding, ReviewFinding, ReviewScope, WorkContract, judge_finding};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::Transaction;
 
 /// Scope metadata accepted on review findings in Team PostgreSQL commands.
@@ -45,6 +45,135 @@ pub struct SubmittedFinding {
     pub scope: Option<SubmittedReviewScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+// Keep the public finding and its persisted shape unchanged. Strip only the two
+// selectors, leaving all other fields to the original closed input schema.
+#[derive(Deserialize)]
+#[serde(try_from = "serde_json::Map<String, Value>")]
+pub(crate) struct SubmittedFindingInput {
+    finding: SubmittedFinding,
+    criterion_ref: Option<String>,
+    rule_ref: Option<String>,
+    criterion_supplied: bool,
+    rule_supplied: bool,
+}
+
+impl TryFrom<serde_json::Map<String, Value>> for SubmittedFindingInput {
+    type Error = serde_json::Error;
+
+    fn try_from(mut fields: serde_json::Map<String, Value>) -> Result<Self, Self::Error> {
+        // A legacy null text parses as None, but still counts as a supplied
+        // field when paired with a selector. Report it only after authorization.
+        Ok(Self {
+            criterion_supplied: fields.contains_key("criterion"),
+            rule_supplied: fields.contains_key("rule"),
+            criterion_ref: fields
+                .remove("criterion_ref")
+                .map(serde_json::from_value)
+                .transpose()?,
+            rule_ref: fields
+                .remove("rule_ref")
+                .map(serde_json::from_value)
+                .transpose()?,
+            finding: serde_json::from_value(Value::Object(fields))?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct FindingReferences {
+    acceptance: Vec<Option<String>>,
+    hard_rules: Vec<Option<String>>,
+}
+
+impl FindingReferences {
+    // Use exact text for identity, since the contract hash ignores entry order.
+    fn key(kind: char, hash: &str, text: &str) -> String {
+        let input = format!("awr-review-finding-v1\0{kind}\0{hash}\0{text}");
+        let digest = crate::source::sha256_hex(input.as_bytes());
+        format!("{kind}-{}", &digest[..16])
+    }
+
+    pub(crate) fn new(contract: &WorkContract, hash: &str) -> Option<Self> {
+        let keys = |kind: char, entries: &[String]| {
+            let mut seen = BTreeMap::new();
+            let mut slots = Vec::with_capacity(entries.len());
+            for (index, text) in entries.iter().enumerate() {
+                let key = Self::key(kind, hash, text);
+                // Leave nulls in published order. A collision invalidates every
+                // occurrence, including the first, but no other entry.
+                if let Some(previous) = seen.insert(key.clone(), index) {
+                    slots[previous] = None;
+                    slots.push(None);
+                } else {
+                    slots.push(ReviewFinding::can_cite_contract_entry(text).then_some(key));
+                }
+            }
+            slots
+        };
+        let refs = Self {
+            acceptance: keys('a', &contract.acceptance),
+            hard_rules: keys('r', &contract.hard_rules),
+        };
+        let available = refs
+            .acceptance
+            .iter()
+            .chain(&refs.hard_rules)
+            .any(Option::is_some);
+        available.then_some(refs)
+    }
+}
+
+impl SubmittedFindingInput {
+    fn has_references(&self) -> bool {
+        self.criterion_ref.is_some() || self.rule_ref.is_some()
+    }
+
+    fn resolve_references(
+        &self,
+        index: usize,
+        contract: &WorkContract,
+        refs: Option<&FindingReferences>,
+    ) -> PgResult<std::borrow::Cow<'_, SubmittedFinding>> {
+        use std::borrow::Cow;
+        if !self.has_references() {
+            return Ok(Cow::Borrowed(&self.finding));
+        }
+        let mut finding = self.finding.clone();
+        for (field, key, supplied, text, keys, entries) in [
+            (
+                "criterion_ref",
+                self.criterion_ref.as_ref(),
+                self.criterion_supplied,
+                &mut finding.criterion,
+                refs.map(|r| &r.acceptance),
+                &contract.acceptance,
+            ),
+            (
+                "rule_ref",
+                self.rule_ref.as_ref(),
+                self.rule_supplied,
+                &mut finding.rule,
+                refs.map(|r| &r.hard_rules),
+                &contract.hard_rules,
+            ),
+        ] {
+            let Some(key) = key else { continue };
+            let invalid = || PgError::review_finding_reference(index, field);
+            if supplied {
+                return Err(invalid());
+            }
+            let (_, entry) = keys
+                .ok_or_else(invalid)?
+                .iter()
+                .zip(entries)
+                .find(|(candidate, _)| candidate.as_ref() == Some(key))
+                .ok_or_else(invalid)?;
+            *text = Some(entry.clone());
+        }
+        Ok(Cow::Owned(finding))
+    }
 }
 
 impl SubmittedFinding {
@@ -219,7 +348,7 @@ pub(crate) async fn record(
     decision: &str,
     reviewer_actor: &str,
     reviewer_person: &str,
-    findings: &[SubmittedFinding],
+    findings: &[SubmittedFindingInput],
     resolutions: &[Resolution],
 ) -> PgResult<Recorded> {
     let tier = governed_tier(tx, tenant, project, snapshot, work).await?;
@@ -229,11 +358,19 @@ pub(crate) async fn record(
     let round = if previous.is_some() { 2 } else { 1 };
     let mut keys = BTreeSet::new();
     let mut recorded = Vec::new();
-    for (index, submitted) in findings.iter().enumerate() {
-        if !keys.insert(submitted.finding_key.clone()) {
+    let refs = if findings.iter().any(SubmittedFindingInput::has_references) {
+        let hash = contract.hash().map_err(|_| PgError::SourceDivergence)?;
+        FindingReferences::new(contract, &hash)
+    } else {
+        None
+    };
+    for (index, input) in findings.iter().enumerate() {
+        if !keys.insert(input.finding.finding_key.clone()) {
             return Err(invalid());
         }
-        let cited_path = submitted.resolved_path()?;
+        let cited_path = input.finding.resolved_path()?;
+        // Store the exact contract text alongside the original path and scope.
+        let submitted = input.resolve_references(index, contract, refs.as_ref())?;
         let finding = submitted.to_review_finding();
         let taken: bool = tx
             .query_one(
@@ -534,6 +671,153 @@ pub(crate) async fn block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn review_contract() -> WorkContract {
+        serde_json::from_value(json!({
+            "codec": WorkContract::CODEC, "work_id":"a", "external_key":"a",
+            "goals":["publish"], "scope_paths":["src"], "required_dependencies":[],
+            "acceptance":["save offline", "save online"],
+            "hard_rules":["retain drafts", "retain history"],
+            "completion_policy":"review", "verification_requirements":["report"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn references_follow_exact_text_across_reordering_but_expire_with_the_contract() {
+        let mut contract = review_contract();
+        let hash = contract.hash().unwrap();
+        let first = FindingReferences::new(&contract, &hash).unwrap();
+        let input: SubmittedFindingInput = serde_json::from_value(json!({
+            "finding_key":"F1", "summary":"A draft was lost",
+            "criterion_ref":first.acceptance[0], "rule_ref":first.hard_rules[0]
+        }))
+        .unwrap();
+        contract.acceptance.reverse();
+        contract.hard_rules.reverse();
+        assert_eq!(contract.hash().unwrap(), hash);
+        let reordered = FindingReferences::new(&contract, &hash).unwrap();
+        assert_eq!(reordered.acceptance[1], first.acceptance[0]);
+        assert_eq!(reordered.hard_rules[1], first.hard_rules[0]);
+        let resolved = input
+            .resolve_references(0, &contract, Some(&reordered))
+            .unwrap();
+        assert_eq!(resolved.criterion.as_deref(), Some("save offline"));
+        assert_eq!(resolved.rule.as_deref(), Some("retain drafts"));
+
+        contract.goals.push("release".into());
+        let changed = FindingReferences::new(&contract, &contract.hash().unwrap()).unwrap();
+        assert!(
+            input
+                .resolve_references(0, &contract, Some(&changed))
+                .is_err()
+        );
+
+        contract.acceptance.push("save offline".into());
+        let hash = contract.hash().unwrap();
+        let ambiguous = FindingReferences::new(&contract, &hash).unwrap();
+        assert!(ambiguous.acceptance[0].is_some());
+        assert_eq!(ambiguous.acceptance[1..], [None, None]);
+        assert!(ambiguous.hard_rules.iter().all(Option::is_some));
+        let duplicate: SubmittedFindingInput = serde_json::from_value(json!({
+            "finding_key":"F1", "summary":"A draft was lost",
+            "criterion_ref":FindingReferences::key('a', &hash, "save offline")
+        }))
+        .unwrap();
+        assert!(
+            duplicate
+                .resolve_references(0, &contract, Some(&ambiguous))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reference_slots_preserve_valid_rows_at_the_utf8_limit_and_reject_unusable_keys() {
+        let mut contract = review_contract();
+        let limit = format!("{}AB", "保存".repeat(341));
+        let over = format!("{limit}C");
+        assert_eq!((limit.len(), over.len()), (2048, 2049));
+        contract.acceptance = vec![over.clone(), limit.clone(), " \n\t".into()];
+        contract.hard_rules = vec!["no\rdrafts".into(), "保留\n草稿".into(), over.clone()];
+        // The contract permits entries which cannot fit in a review finding.
+        let hash = contract.hash().unwrap();
+        let refs = FindingReferences::new(&contract, &hash).unwrap();
+        let slots = json!(refs);
+        for category in ["acceptance", "hard_rules"] {
+            let entries = slots[category].as_array().unwrap();
+            assert_eq!(entries.len(), 3);
+            assert!(entries[0].is_null());
+            assert!(entries[1].is_string());
+            assert!(entries[2].is_null());
+        }
+        let valid: SubmittedFindingInput = serde_json::from_value(json!({
+            "finding_key":"F1", "summary":"A draft was lost",
+            "criterion_ref":slots["acceptance"][1], "rule_ref":slots["hard_rules"][1],
+            "counterexample":{"given":"Offline", "when":"Save", "then":"No draft remains"}
+        }))
+        .unwrap();
+        let submitted = valid.resolve_references(0, &contract, Some(&refs)).unwrap();
+        assert_eq!(submitted.criterion.as_deref(), Some(limit.as_str()));
+        assert_eq!(submitted.rule.as_deref(), Some("保留\n草稿"));
+        let judged = judge_finding(
+            &submitted.to_review_finding(),
+            1,
+            &contract.acceptance,
+            &contract.hard_rules,
+            DeliveryTier::Required,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(judged.severity, "blocking");
+
+        // A client that already has a key for an invalid row cannot cite it.
+        for (kind, field) in [('a', "criterion_ref"), ('r', "rule_ref")] {
+            let mut value = json!({"finding_key":"F2", "summary":"A draft was lost"});
+            value[field] = json!(FindingReferences::key(kind, &hash, &over));
+            let submitted: SubmittedFindingInput = serde_json::from_value(value).unwrap();
+            let error = submitted
+                .resolve_references(0, &contract, Some(&refs))
+                .unwrap_err();
+            assert_eq!(
+                error.review_finding_input_diagnostic().unwrap()["invalid_field"],
+                format!("/args/findings/0/{field}")
+            );
+        }
+    }
+
+    #[test]
+    fn references_allow_an_empty_category_and_omit_a_wholly_unusable_set() {
+        let mut contract = review_contract();
+        contract.hard_rules.clear();
+        let refs = FindingReferences::new(&contract, &contract.hash().unwrap()).unwrap();
+        assert!(refs.hard_rules.is_empty());
+        assert!(refs.acceptance.iter().all(Option::is_some));
+
+        contract.acceptance = vec!["x".repeat(2049)];
+        assert!(FindingReferences::new(&contract, &contract.hash().unwrap()).is_none());
+        contract.hard_rules = vec!["\t".into()];
+        assert!(FindingReferences::new(&contract, &contract.hash().unwrap()).is_none());
+
+        contract.hard_rules.push("retain drafts".into());
+        let refs = FindingReferences::new(&contract, &contract.hash().unwrap()).unwrap();
+        assert_eq!(refs.acceptance, [None]);
+        assert!(refs.hard_rules[0].is_none());
+        assert!(refs.hard_rules[1].is_some());
+    }
+
+    #[test]
+    fn short_references_keep_finding_inputs_closed_and_require_strings() {
+        for (field, value) in [
+            ("criterion_ref", Value::Null),
+            ("rule_ref", json!(1)),
+            ("criterion_index", json!(0)),
+            ("severity", json!("blocking")),
+        ] {
+            let mut input = json!({"finding_key":"A", "summary":"A draft was lost"});
+            input[field] = value;
+            assert!(serde_json::from_value::<SubmittedFindingInput>(input).is_err());
+        }
+    }
 
     #[test]
     fn normalize_rel_path_rejects_traversal_and_normalizes_dot_segments() {

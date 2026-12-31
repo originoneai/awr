@@ -432,7 +432,7 @@ pub(super) async fn start(
         None
     };
     let next_action = if terminal_reporting.is_some() {
-        "Execute once under the current lease. Stop and report workspace execution before repository push/publication, external review, shared-target merge or deployment; use separate delivery operations. A succeeded, failed or cancelled report states executor_stopped and no_external_effects as true or false, never omitted or null. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. A replay or unknown response never authorizes another start. Do not claim OS/sandbox isolation from AWR metadata alone."
+        "Execute once under the current lease. Before reporting success, prepare the exact review artifact. For Git work without a delivery channel, include the commit ID and how the reviewer can obtain it with existing permissions. Stop and report workspace execution before repository push/publication, external review, shared-target merge or deployment; use separate delivery operations. A succeeded, failed or cancelled report states executor_stopped and no_external_effects as true or false, never omitted or null. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. A replay or unknown response never authorizes another start. Do not claim OS/sandbox isolation from AWR metadata alone."
     } else {
         "Execute once under the current lease; report observations. A replay or unknown response never authorizes another start. Do not claim OS/sandbox isolation from AWR metadata alone."
     };
@@ -645,7 +645,7 @@ pub(super) async fn report(
         "work_version":work_version.to_string(),"work_completed":false,"resource_release_performed":effects_settled,
         "resources_released":settled.as_ref().map_or(0,|s|s.resources.len()),
         "reconciliation_supported":true,
-        "next_action":if effects_settled && a.outcome == "succeeded" {"Refresh work context; submit the exact readable artifact for independent Agent review. Workspace settlement is a caller assertion, not external delivery or acceptance."}
+        "next_action":if effects_settled && a.outcome == "succeeded" {"Refresh work context and submit the exact readable artifact for independent Agent review. For Git work without a delivery channel, ensure the reviewer can retrieve the exact commit through an authorized source before requesting review. Do not update the shared target. Settlement alone grants no publication or acceptance."}
             else if effects_settled {"Refresh work context and assess a new attempt or handoff. Settled failure or cancellation is not task completion; do not replay the stopped execution."}
             else {"Have an authorized recovery operator inspect the receipt and reconcile actual effects. Do not retry or complete while recovery is blocked."}});
     if let Some(provenance) = baseline_transition_provenance {

@@ -97,6 +97,24 @@ shows it with a counterexample blocks; everything else is a deferred record that
 Findings and resolutions are appended to `review_findings` under the verified reviewer, and
 `review.inspect` shows them.
 
+To cite an entry, read the current `work.prepare` response. For an acceptance condition, use the
+value at the same index in `data.finding_references.acceptance` as the selected entry in
+`data.published_contract.acceptance`. Send the value as `criterion_ref`. For a hard rule, take
+`rule_ref` from the matching position in `data.finding_references.hard_rules`. Use both arrays
+from the same response. When references are omitted, a valid exact entry can still be sent in
+`criterion` or `rule`. A null slot has no usable short reference. Text must fit 2048 UTF-8 bytes.
+Supply only one form per entry. Keep the explanation in `summary` and the reproduction
+in `counterexample`.
+
+The service resolves each reference to the current entry before judging the finding and recording
+the original wording. A stale, unknown or mismatched reference cannot authorize a decision.
+Refresh the work and round before correcting a rejected request. If the outcome is uncertain,
+check `command.inspect` before making another decision.
+
+A decision in `review.inspect` may include `reviewer_display_name` when the reader has directory
+access and the reviewer still resolves to the recorded active person. The name is optional.
+Review authority and history remain bound to the recorded identities.
+
 For governed work:
 
 * each return needs a blocking finding in that decision. An unresolved finding from a previous

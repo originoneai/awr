@@ -7,14 +7,11 @@ import { humanText } from '../i18n/human-language';
 import { hasObservationValue } from '../core/observation/values';
 import { isAuthError } from '../lib/api';
 import { handoffsQueryOptions } from '../lib/collaboration';
+import { at } from '../lib/json';
 import { useRevocation } from '../lib/revocation';
 import type { WorkSnapshotData } from '../lib/types';
 import { RecordedTime } from './RecordedTime';
 import { ObservationForbidden } from './states';
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 const HANDOFF_STATUS = {
   proposed: 'proposed', inspected: 'inspected', accepted: 'accepted',
@@ -29,7 +26,9 @@ export function WorkResponsibility({ project, workId, snapshot }: { project: str
   const observation = snapshot.observation;
   const responsibility = observation?.responsibility;
   const claim = observation?.claim;
-  const reporter = record(record(observation?.progress).origin).actor_name;
+  // A reviewer checkpoint may be hidden from the executor's progress view.
+  const missing = at(observation, ['missing', 'progress']);
+  const noReport = observation?.progress === null && (missing === 'no_session' || missing === 'not_reported_by_client');
   function name(value: unknown) {
     if (!hasObservationValue(value)) return t('collaboration.nameMissing');
     return typeof value === 'string' && readsAsName(value.trim()) ? value.trim() : humanText('nameUnavailable', i18n.language);
@@ -44,8 +43,9 @@ export function WorkResponsibility({ project, workId, snapshot }: { project: str
     ? t('collaboration.noExecutor') : name(responsibility.executor_person_name);
   const agent = !responsibility ? t('collaboration.unavailable') : responsibility.current_executor === null
     ? t('collaboration.noExecutor') : name(responsibility.executor_agent_name);
-  const reportName = !observation || !('progress' in observation) ? t('collaboration.unavailable')
-    : observation.progress === null ? t('collaboration.noReport') : name(reporter);
+  const reportName = observation?.progress
+    ? name(at(observation.progress, ['origin', 'actor_name']))
+    : t(noReport ? 'collaboration.noReport' : 'collaboration.reportUnavailable');
   const data = handoffs.data?.result.data;
   const refresh = () => cursors.length > 1 ? setCursors([null]) : void handoffs.refetch();
   if (revoked) return <ObservationForbidden />;

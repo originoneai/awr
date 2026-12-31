@@ -105,10 +105,17 @@ function ChangeDetails({ fields }: { fields: NonNullable<PlanningCandidatesData[
     }
     if (!prose) return t('plan.changes.policy.availableToAgent');
     const values = Array.isArray(item.value) ? item.value : [item.value];
-    return values
-      .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-      .map((value) => readableNarrative(value, i18n.language) ?? humanText('contentUnavailable', i18n.language))
-      .join(' · ') || t('plan.changes.notSet');
+    const details: string[] = [];
+    let hidden = 0;
+    for (const value of values) {
+      if (typeof value !== 'string' || !value.trim()) continue;
+      const text = readableNarrative(value, i18n.language);
+      if (text) details.push(text);
+      else hidden++;
+    }
+    if (hidden === 1) details.push(humanText('contentUnavailable', i18n.language));
+    if (hidden > 1) details.push(t('plan.changes.hiddenItems', { count: hidden }));
+    return details.join(' · ') || t('plan.changes.notSet');
   }
 
   return (
@@ -204,11 +211,13 @@ export function PlanningChanges({ project, stream }: { project: string; stream: 
                     const comparison = (['added', 'changed', 'removed', 'unchanged'] as const)
                       .filter((kind) => counts[kind] > 0)
                       .map((kind) => t(`plan.changes.summary.${kind}`, { count: counts[kind] }));
-                    const author = item.author.display_name && readsAsName(item.author.display_name)
-                      ? item.author.display_name
-                      : item.author.display_name
-                        ? humanText('nameUnavailable', i18n.language)
-                        : t('plan.changes.authorUnknown');
+                    const author = item.author.display_name;
+                    const proposal = author ? t('plan.changes.proposedBy', {
+                      name: readsAsName(author) ? author : humanText('nameUnavailable', i18n.language),
+                    }) : t('plan.changes.authorUnknown');
+                    const approval = item.approval.value;
+                    const name = approval?.display_name?.trim();
+                    const approver = name && name !== approval?.actor_id && readsAsName(name) ? name : null;
                     return (
                       <li key={item.candidate_id} className="work-plan-obs-item">
                         <div className="work-plan-obs-item-head">
@@ -220,8 +229,16 @@ export function PlanningChanges({ project, stream }: { project: string; stream: 
                           </span>
                         </div>
                         <span className="work-plan-obs-meta">
-                          {author} · {t('plan.changes.updated', { time: formatUnixMs(item.updated_at_unix_ms, i18n.language) })}
+                          {proposal} · {t('plan.changes.updated', { time: formatUnixMs(item.updated_at_unix_ms, i18n.language) })}
                         </span>
+                        {approval ? (
+                          <span className="work-plan-obs-meta">
+                            {approval.self_approved
+                              ? t('plan.changes.selfApproved', { name: approver ?? t('plan.changes.approverUnknown') })
+                              : approver ? t('plan.changes.approvedBy', { name: approver }) : t('plan.changes.approverUnknown')}
+                            {' · '}{formatUnixMs(approval.at_unix_ms, i18n.language)}
+                          </span>
+                        ) : null}
                         {!item.baseline.matches_current && !item.activation.value && item.state !== 'rejected' ? (
                           <Alert type="info" showIcon title={t('plan.changes.planChanged')} />
                         ) : null}

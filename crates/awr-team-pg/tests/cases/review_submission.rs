@@ -1702,9 +1702,36 @@ async fn legacy_artifact_review_without_neutral_delivery_keeps_its_existing_poli
     seed_review_actors(&admin).await;
     let report = evidence(&reads, "legacy-report", REPORT, None).await;
     let round = run(&reads, A, "legacy-open", "review.open", opening(&report)).await;
+    // Even an identical later attachment cannot replace the reviewed evidence.
+    let later = evidence(&reads, "later-report", REPORT, None).await;
     let review = inspect_round(&reads, &round).await;
-    assert_eq!(review["submission"]["delivery_required"], false);
-    assert_eq!(review["submission"]["reason"], "legacy_evidence_review");
+    let submission = &review["submission"];
+    assert_eq!(submission["delivery_required"], false);
+    assert_eq!(submission["reason"], "legacy_evidence_review");
+    assert_eq!(submission["candidate_current"], false);
+    assert_eq!(submission["repository_verification_inferred"], false);
+    assert_eq!(submission["artifacts"].as_array().unwrap().len(), 1);
+    let primary = &submission["artifacts"][0];
+    assert_eq!(primary["primary_evidence"], true);
+    assert!(primary["manifest_artifact_id"].is_null());
+    assert_eq!(primary["query"]["artifact_id"], report["artifact_id"]);
+    assert_eq!(
+        primary["query"]["expected_sha256"],
+        report["artifact_digest"]
+    );
+    assert!(!review.to_string().contains(REPORT.trim()));
+    assert!(
+        !review
+            .to_string()
+            .contains(later["artifact_id"].as_str().unwrap())
+    );
+    let q: awr_team_pg::WorkstreamQuery = serde_json::from_value(primary["query"].clone()).unwrap();
+    let read = reads
+        .query(TENANT, PROJECT, REVIEWER_TOKEN, q.clone())
+        .await
+        .unwrap();
+    assert_eq!(read["data"]["text"], REPORT);
+    assert!(reads.query(TENANT, PROJECT, B, q).await.is_err());
     let approved = run(
         &reads,
         REVIEWER_TOKEN,
@@ -1715,6 +1742,83 @@ async fn legacy_artifact_review_without_neutral_delivery_keeps_its_existing_poli
     .await;
     assert_eq!(approved["state"], "approved");
     assert_eq!(approved["task_complete"], false);
+}
+
+#[tokio::test]
+async fn workspace_review_reads_large_primary_by_digest_and_withholds_drift_or_revocation() {
+    let (_guard, admin, _, reads) = setup().await;
+    seed_review_actors(&admin).await;
+    let bytes = vec![0xff; 2049];
+    let digest = hex_encode(&Sha256::digest(&bytes));
+    let args = json!({
+        "session_id":"session-a","expected_session_version":"1","dirty_tree":false,
+        "artifact_hex":hex_encode(&bytes),"payload":{"passed":true,"output_digest":digest}
+    });
+    let primary = run(&reads, A, "primary", "evidence.submit", args.clone()).await;
+    let round = run(&reads, A, "open", "review.open", opening(&primary)).await;
+    run(&reads, A, "same-content", "evidence.submit", args).await;
+    let review = inspect_round(&reads, &round).await;
+    let submission = &review["submission"];
+    let part = &submission["artifacts"][0]["segment_query"];
+    assert_eq!(part["op"], "artifact.segment");
+    assert_eq!(part["expected_sha256"], digest);
+    assert_eq!(part["artifact_id"], primary["artifact_id"]);
+    assert_eq!(submission["guidance"]["action"]["query"], *part);
+    let first = reads
+        .query(
+            TENANT,
+            PROJECT,
+            REVIEWER_TOKEN,
+            serde_json::from_value(part.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["data"]["range"]["end_exclusive"], 2048);
+    let last = reads
+        .query(
+            TENANT,
+            PROJECT,
+            REVIEWER_TOKEN,
+            serde_json::from_value(first["data"]["next_query"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(last["data"]["end_of_artifact"], true);
+    assert_eq!(last["data"]["range"]["start"], 2048);
+    assert_eq!(last["data"]["content_base64"], "/w==");
+
+    // Same length, wrong content. No replacement by equal digest or recency.
+    let id = primary["artifact_id"].as_str().unwrap();
+    let mut corrupt = bytes.clone();
+    corrupt[0] = 0;
+    for (content, count) in [(corrupt, 0), (bytes, 1)] {
+        admin
+            .execute(
+                "UPDATE awr_team.artifacts SET content=$2 WHERE id=$1",
+                &[&id, &content],
+            )
+            .await
+            .unwrap();
+        let reviewed = inspect_round(&reads, &round).await;
+        assert_eq!(
+            reviewed["submission"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            count
+        );
+    }
+    admin
+        .execute(
+            "UPDATE awr_team.evidence SET status='revoked',revoked_at=clock_timestamp(),
+         revoked_by_actor_id='runner',revoked_reason='withdrawn' WHERE id=$1",
+            &[&primary["evidence_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    let withdrawn = inspect_round(&reads, &round).await;
+    assert_eq!(withdrawn["submission"]["artifacts"], json!([]));
+    assert!(!withdrawn.to_string().contains(id));
 }
 
 #[tokio::test]

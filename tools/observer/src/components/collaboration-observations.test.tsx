@@ -325,6 +325,23 @@ describe('responsibility and handoffs', () => {
     expectProductOnly(container);
   });
 
+  it.each(['zh-CN', 'en-US'])('only reports an absence when the read confirms it in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    for (const reason of ['no_session', 'not_reported_by_client', 'permission_restricted', 'client_collection_unsupported', null]) {
+      const observation = { ...snapshot.observation, progress: null, missing: { progress: reason } };
+      const view = mount(<WorkResponsibility project="portal" workId="customer-portal" snapshot={{ observation }} />,
+        () => response({ items: [], total: 0, next_cursor: null, as_of: { at_unix_ms: AT } }));
+      await screen.findByText(i18n.t('collaboration.noHandoffs'));
+      const panel = screen.getByTestId('work-responsibility');
+      const absent = reason === 'no_session' || reason === 'not_reported_by_client';
+      expect(panel.textContent).toContain(i18n.t(absent ? 'collaboration.noReport' : 'collaboration.reportUnavailable'));
+      expect(panel.textContent).not.toContain(i18n.t(absent ? 'collaboration.reportUnavailable' : 'collaboration.noReport'));
+      expect(panel.textContent).toContain('Lin Chen');
+      expectProductOnly(view.container);
+      view.unmount();
+    }
+  });
+
   it('keeps readable responsibility when handoff history is forbidden', async () => {
     const { client } = mount(<WorkResponsibility project="portal" workId="customer-portal" snapshot={snapshot} />, () => error('Forbidden'));
     await screen.findByTestId('state-forbidden');

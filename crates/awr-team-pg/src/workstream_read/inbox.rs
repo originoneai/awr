@@ -665,14 +665,19 @@ fn select(
                 && relation == "owned_by_me"
                 && data["responsibility"]["current_executor_matches_client"] == true
                 && c["review"]["state"] == "rejected"
-                && c["review"]["current_candidate"] == true
+                && (c["review"]["current_candidate"] == true
+                    || (c["delivery_required"] == false && c["candidate"].is_null()))
                 && c["review"]["repeated_return"] == false
                 && data["claim"]["lease_live"] == true
             {
                 if execution["state"] == "running" {
                     "Keep the running revision. When the work has stopped, use awr team execution report before publishing. Do not start it again."
-                } else {
+                } else if c["delivery_required"] == false && c["candidate"].is_null() {
+                    "Inspect the return and keep your claim. If the output changes, start a new authorized execution and report it. Use evidence.submit for the exact settled output and review.open for fresh review. For Git, provide an authorized way to read the exact commit without updating the shared target."
+                } else if c["delivery_channel"]["registered_for_candidate"] == true {
                     "Inspect the return reason and keep the current claim. If the revision still needs work use awr team execution start. Report before publishing. For a settled revision with a single local Git artifact publish the new commit and use awr team submit-git for fresh review."
+                } else {
+                    "Inspect the return reason and keep the current claim. If the revision still needs work use awr team execution start. Report before publishing. Check delivery.neutral.inspect for the current delivery channel before submitting a new version."
                 }
             } else {
                 "Inspect the current return reason and arrange revised evidence and independent review."
@@ -1200,6 +1205,36 @@ mod tests {
                 .unwrap()
                 .contains("awr team review --review-id")
         );
+    }
+
+    #[test]
+    fn returned_workspace_review_without_a_route_keeps_the_author_on_evidence() {
+        let mut data = json!({
+            "work_id":"a", "workstream_id":"s", "claim":{"lease_live":true},
+            "responsibility":{"relation":"owned_by_me","current_executor_matches_client":true},
+            "execution":{"state":"succeeded","effects_settled":true},
+            "collaboration":{"delivery_required":false,"candidate":null,
+                "review":{"id":"returned","state":"rejected","repeated_return":false}}
+        });
+        let advice = |data: &Value| {
+            let hint = select(data, false, false, true, false, false, true).unwrap();
+            assert_eq!(hint["action"]["query"]["review_round_id"], "returned");
+            hint["action"]["note"].as_str().unwrap().to_owned()
+        };
+        let note = advice(&data);
+        assert!(note.contains("evidence.submit"));
+        assert!(note.contains("review.open"));
+        assert!(!note.contains("submit-git"));
+        data["execution"]["state"] = json!("running");
+        assert!(advice(&data).contains("Do not start it again"));
+        data["execution"]["state"] = json!("succeeded");
+        data["collaboration"]["delivery_required"] = json!(true);
+        data["collaboration"]["review"]["current_candidate"] = json!(true);
+        data["collaboration"]["candidate"] = json!({"current":true});
+        data["collaboration"]["delivery_channel"] = json!({"registered_for_candidate":true});
+        assert!(advice(&data).contains("submit-git"));
+        data["collaboration"]["delivery_channel"]["registered_for_candidate"] = json!(false);
+        assert!(!advice(&data).contains("submit-git"));
     }
 
     #[test]

@@ -1059,6 +1059,31 @@ async fn current_prepare_guidance(
     store.query(TENANT, PROJECT, token, q).await.unwrap()["data"]["guidance"].clone()
 }
 
+// Review selectors are optional and have lower priority than actionable guidance.
+// Check both boundaries so extra metadata cannot displace the command base.
+async fn prepared_command_bytes(
+    store: &WorkstreamReadStore,
+    session: &str,
+    prepared: &Value,
+) -> usize {
+    let mut with_command = prepared["data"].clone();
+    let selectors = with_command
+        .as_object_mut()
+        .unwrap()
+        .remove("finding_references")
+        .unwrap();
+    assert!(selectors.is_object());
+    assert!(with_command["guidance"]["action"]["command_base"].is_object());
+    let size = serde_json::to_vec(&with_command).unwrap().len();
+    let mut q = query("work.prepare");
+    q.work_id = Some("a".into());
+    q.session_id = Some(session.into());
+    q.max_context_bytes = Some(size);
+    let exact = store.query(TENANT, PROJECT, A, q).await.unwrap();
+    assert_eq!(exact["data"], with_command);
+    size
+}
+
 fn assert_no_prepare_base(hint: &Value) {
     assert!(hint["action"].get("command_base").is_none(), "{hint}");
     assert!(hint["action"].get("caller_slots").is_none(), "{hint}");
@@ -1192,7 +1217,7 @@ async fn both_intake_paths_guide_owned_preparation_and_exact_execution_admission
         let p = assert_entry_guidance(&store, &session, "execution.prepare").await;
         assert_eq!(pointed["data"]["guidance"], p["data"]["guidance"]);
         assert_eq!(entry_state(&admin).await, before);
-        let enriched_bytes = serde_json::to_vec(&p["data"]).unwrap().len();
+        let enriched_bytes = prepared_command_bytes(&store, &session, &p).await;
         let mut bounded_query = query("work.prepare");
         bounded_query.work_id = Some("a".into());
         bounded_query.session_id = Some(session.clone());
@@ -1355,7 +1380,7 @@ async fn declare_client_checkpoint_base_then_refresh_prepare_uses_new_session_ve
     assert_eq!(p["data"]["guidance"]["code"], "declare_client");
     assert_eq!(p["data"]["guidance"], pointed["data"]["guidance"]);
 
-    let enriched_bytes = serde_json::to_vec(&p["data"]).unwrap().len();
+    let enriched_bytes = prepared_command_bytes(&store, &session, &p).await;
     let mut bounded_query = query("work.prepare");
     bounded_query.work_id = Some("a".into());
     bounded_query.session_id = Some(session.clone());
