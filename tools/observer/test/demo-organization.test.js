@@ -694,7 +694,8 @@ test('demo work.list uses the Rust outcome shapes and every available task fact 
     const task = adaptedById.get(source.work_id);
     assert.equal(task.started, source.started, `${source.work_id} started`);
     if (source.report) {
-      assert.equal(task.agentName, source.report.reporter, `${source.work_id} Agent name`);
+      assert.equal(task.reporterName, source.report.reporter, `${source.work_id} reporter`);
+      assert.equal(task.agentName, source.agent_name ?? undefined, `${source.work_id} Agent name`);
       assert.notEqual(task.integrated, undefined, `${source.work_id} integration fact`);
     }
   }
@@ -711,7 +712,10 @@ test('summary.execution maps active, ended and no_session without guessing when 
   const byId = new Map(allDemoWorkItems(demo).map((item) => [item.work_id, item]));
   const active = byId.get('T-103');
   assert.deepEqual(active.summary.execution, {
-    value: { session_state: 'active', last_checkpoint_at_unix_ms: 1795088880000 },
+    value: {
+      session_state: 'active', last_checkpoint_at_unix_ms: 1795088880000,
+      executor_agent_name: 'Claude 桌面', session_matches_executor: true,
+    },
     as_of_unix_ms: fixture.now_unix_ms,
     reason: null,
   });

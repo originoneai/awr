@@ -38,7 +38,9 @@ const LIST_PAGE_QUERY: &str = concat!("WITH page AS MATERIALIZED (
             AND ev.payload_json->>'origin'='personal_history_import'
             AND ev.payload_json->'original_evidence'->>'level' IN ('locally_verified','real_environment_validated','release_candidate','released')
             AND a.state='finalized' AND ev.digest=a.sha256
-        )), FALSE) AS personal_verified_ev
+        )), FALSE) AS personal_verified_ev,
+        NULLIF(executor.display_name, executor.id) AS executor_agent_name,
+        COALESCE(executor.id=s.actor_id, FALSE) AS session_matches_executor
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
         LEFT JOIN (", crate::workstream_command::reopen::reopen_boundaries_sql!("$2"), ") boundary ON boundary.work_id=c.work_id
@@ -51,8 +53,11 @@ const LIST_PAGE_QUERY: &str = concat!("WITH page AS MATERIALIZED (
           ON (t.tenant_id,t.project_id,t.work_id)=(c.tenant_id,c.project_id,c.work_id)
         LEFT JOIN awr_team.persons p
           ON (p.tenant_id,p.project_id,p.id)=(t.tenant_id,t.project_id,t.owner_person_id)
+        LEFT JOIN awr_team.actors executor
+          ON t.executor_kind='agent_run' AND executor.tenant_id=t.tenant_id AND executor.id=t.executor_agent_id
         LEFT JOIN LATERAL (
-          SELECT s.id,s.client_info_json,s.state AS session_state,(extract(epoch FROM cp.created_at)*1000)::bigint AS last_checkpoint_at_unix_ms FROM awr_team.sessions s
+          SELECT s.id,s.client_info_json,s.state AS session_state,(extract(epoch FROM cp.created_at)*1000)::bigint AS last_checkpoint_at_unix_ms,
+            s.actor_id FROM awr_team.sessions s
           LEFT JOIN awr_team.checkpoints cp
             ON (cp.tenant_id,cp.project_id,cp.session_id,cp.id)=(s.tenant_id,s.project_id,s.id,s.latest_checkpoint_id)
             AND (boundary.reopened_at IS NULL OR cp.observed_revision>=boundary.reopened_at)
@@ -202,6 +207,33 @@ fn field(value: Value, at: i64, missing: &str) -> Value {
     }
 }
 
+// The selected receipt is joined on the current work and contract. Only a
+// confirmed closure can let a work-wide report supersede a live claim's report.
+fn confirmed_work_report(
+    row: &tokio_postgres::Row,
+    contract: &str,
+    receipt: Option<&str>,
+    current: Option<&Value>,
+) -> bool {
+    let revision: i64 = row.get("observed_revision");
+    if receipt.is_none_or(|id| id.trim().is_empty())
+        || contract.trim().is_empty()
+        || row.get::<_, &str>("contract_hash") != contract
+        || row.get::<_, &str>("session_id").trim().is_empty()
+        || row.get::<_, &str>("actor_id").trim().is_empty()
+        || revision < 0
+    {
+        return false;
+    }
+    match current {
+        None | Some(Value::Null) => true,
+        Some(report) => report["recorded_project_revision"]
+            .as_str()
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|previous| (0..=revision).contains(&previous)),
+    }
+}
+
 pub(super) async fn read(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -300,9 +332,16 @@ pub(super) async fn read_with_history(
             .as_ref()
             .map(|row| crate::feedback::structured_waits_from_row(row, &contract));
         let reading = readings.get(&work);
-        let report = reading
-            .and_then(|r| r.current_progress(&contract, observed))
-            .or_else(|| report_row.as_ref().map(|row| crate::feedback::report_value(row, "progress", &contract, observed)))
+        let runtime: Option<&str> = r.get(4);
+        let completion_receipt_id: Option<String> = r.get(17);
+        let current = reading.and_then(|r| r.current_progress(&contract, observed));
+        // Without a live claim the ordinary work history (including stale
+        // reports) remains visible. A silent live claim still masks that history.
+        let report = report_row.as_ref()
+            .filter(|row| current.is_none() || (runtime == Some("completed")
+                && confirmed_work_report(row, &contract, completion_receipt_id.as_deref(), current.as_ref())))
+            .map(|row| crate::feedback::report_value(row, "progress", &contract, observed))
+            .or(current)
             .unwrap_or(Value::Null);
         let reported = report["reported_at_unix_ms"].as_i64().unwrap_or(observed);
         let external_wait = waits
@@ -314,10 +353,14 @@ pub(super) async fn read_with_history(
                     .iter()
                     .find(|item| item["waiting_on"]["kind"] == "external_party")
             })
-            .map(|item| {
+            .zip(report_row.as_ref())
+            .map(|(item, row)| {
+                // A wait can come from another session than the selected report.
+                let origin = crate::feedback::report_value(row, "progress", &contract, observed);
                 json!({
                     "party": item["waiting_on"]["name"],
                     "since_unix_ms": item["since_unix_ms"],
+                    "stale": origin["stale"],
                 })
             })
             .unwrap_or(Value::Null);
@@ -351,7 +394,9 @@ pub(super) async fn read_with_history(
         let checkpoint = r.get::<_,Option<i64>>(10);
         let execution = match session_state {
             Some(state) => field(
-                json!({"session_state":state,"last_checkpoint_at_unix_ms":checkpoint}),
+                json!({"session_state":state,"last_checkpoint_at_unix_ms":checkpoint,
+                    "executor_agent_name":r.get::<_,Option<&str>>("executor_agent_name"),
+                    "session_matches_executor":r.get::<_,bool>("session_matches_executor")}),
                 observed,
                 "no_session",
             ),
@@ -360,7 +405,6 @@ pub(super) async fn read_with_history(
         let definition_state: String = r.get(14);
         let deprecation_decision_id: Option<String> = r.get(15);
         let superseded_by_work_id: Option<String> = r.get(16);
-        let completion_receipt_id: Option<String> = r.get(17);
         let completion_policy: Option<String> = r.get(18);
         let completion_independence: Option<String> = r.get(19);
         let completion_team_ind: Option<bool> = r
@@ -394,7 +438,7 @@ pub(super) async fn read_with_history(
             "summary":{"version":1,
                 "owner":field(owner,observed,owner_missing),
                 "phase":field(report["phase"].clone(),reported,missing),
-                "runtime":field(json!(r.get::<_,Option<String>>(4)),observed,"no_runtime"),
+                "runtime":field(json!(runtime),observed,"no_runtime"),
                 "execution":execution,
                 "outcome":field(outcome,if integration.is_null(){reported}else{observed},"no_reported_outcome"),
                 "completion":field(completion_summary,observed,"no_completion"),

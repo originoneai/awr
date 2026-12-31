@@ -14,6 +14,7 @@ import { WorkDetailPanel } from '../components/WorkDetailPanel';
 import { deriveTrouble, workLabel } from '../core/observation';
 import { extractFeedbackDimensions } from '../core/observation/feedback-diagnostic';
 import { groupedOwnerMatches, projectOwnerNames, readsAsName } from '../core/observation/owner';
+import { reportedWaitState } from '../core/observation/reported-wait';
 import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
 import {
   awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, reportPrecedesEvent, waitingAfterRelease,
@@ -34,7 +35,7 @@ import {
 import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
-import type { TeamOverviewModelResponse, TeamOverviewResponse, TeamReadResponse, TeamWork, WorkSnapshotData } from '../lib/types';
+import type { TeamFreshness, TeamOverviewModelResponse, TeamOverviewResponse, TeamReadResponse, TeamWork, WorkSnapshotData } from '../lib/types';
 import './TaskDetailPage.css';
 
 function mapRawTaskStatus(status: string | null | undefined): DerivedTaskStatus {
@@ -128,6 +129,7 @@ export function resolveTaskStatus({
   derivedTask,
   derivedOverview,
   snapshot,
+  waitFreshness,
   fallbackStatus,
   nowUnixMs,
   stalledAfterDays = 1,
@@ -136,6 +138,7 @@ export function resolveTaskStatus({
   derivedTask: DerivedTask | null;
   derivedOverview: ReturnType<typeof deriveOverview> | null;
   snapshot?: WorkSnapshotData | null;
+  waitFreshness?: TeamFreshness | null;
   fallbackStatus?: string | null;
   nowUnixMs?: number | null;
   stalledAfterDays?: number;
@@ -180,13 +183,14 @@ export function resolveTaskStatus({
     return 'waiting';
   }
 
-  if (snapshot?.observation?.structured_waits?.status === 'provided'
-    && snapshot.observation.structured_waits.contract_matches_current === true
-    && (snapshot.observation.structured_waits.items?.length ?? 0) > 0) {
+  if (reportedWaitState(snapshot?.observation, waitFreshness) === 'current') {
     return 'waiting';
   }
 
-  if (progressPhase === 'waiting_for_answer' || progressPhase === 'waiting_user' || progressPhase === 'waiting_dependency' || progressPhase === 'blocked') {
+  if (progress?.stale !== true && progress?.contract_matches_current !== false && waitFreshness !== null
+    && (!waitFreshness || (waitFreshness.authoritative.status === 'measured'
+      && !['failed', 'stale'].includes(waitFreshness.report_received.status)))
+    && (progressPhase === 'waiting_for_answer' || progressPhase === 'waiting_user' || progressPhase === 'waiting_dependency' || progressPhase === 'blocked')) {
     return 'waiting';
   }
   if (progressPhase === 'in_progress' || progressPhase === 'implementing' || progressPhase === 'testing') {
@@ -629,6 +633,7 @@ export function TaskDetailPage() {
     derivedTask,
     derivedOverview: aligned,
     snapshot: snapshotData,
+    waitFreshness: conflict ? null : snapshot.data?.freshness,
     fallbackStatus: matchedWork?.status,
     nowUnixMs: overviewModel.data?.input?.options?.nowUnixMs ?? null,
     stalledAfterDays: overviewModel.data?.input?.options?.stalledAfterDays ?? 1,
@@ -681,14 +686,16 @@ export function TaskDetailPage() {
     && readsAsName(matchedWork.owner_person) ? matchedWork.owner_person.trim() : null;
   const ownerName = ownerRef && !overview.isError
     ? projectOwnerNames(overviewModel.data, overview.data)(derivedTask) : listedName;
-  // The list names the last reporter, which may be the person arranging a handoff.
+  // An explicit missing executor must not be filled from another snapshot.
   const responsibility = observation?.responsibility;
   const listedRuntime = asObject(at(matchedWork, ['observation_summary', 'runtime']));
   const awaitingExecutor = responsibility?.current_executor == null
     && (responsibility?.pending != null || observation?.runtime === null
       || (listedRuntime?.value === null && listedRuntime.reason === 'no_runtime')
       || derivedStatus === 'ready' || derivedStatus === 'planned');
-  const agentLabel = awaitingExecutor ? null : derivedTask?.agentName ?? matchedWork?.agent;
+  const agentLabel = awaitingExecutor || responsibility?.current_executor === null ? null
+    : responsibility && Object.hasOwn(responsibility, 'executor_agent_name')
+      ? responsibility.executor_agent_name : derivedTask?.agentName ?? matchedWork?.agent;
   const agentName = typeof agentLabel === 'string' && readsAsName(agentLabel.trim()) ? agentLabel.trim() : null;
   const projectList = projects.data?.projects ?? [];
   const matchedProjectIndex = projectList.findIndex((item) => item.key === project);

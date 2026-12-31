@@ -360,6 +360,9 @@ describe('verified and unknown guards', () => {
     expect(one(merged, { reviewRounds: complete([reviewRound('filters', 'open')]) }).status).toBe('review');
     expect(one(merged, { reviewRounds: complete([reviewRound('filters', 'rejected')]) }).status).toBe('returned');
     expect(one({ ...task, executionHealth: { ...task.executionHealth!, state: 'recovery' } }).status).toBe('unknown');
+    const stale = { ...task, report: { completed: false, stale: true, reportedAtUnixMs: NOW - 20 * 60_000 } };
+    expect(one(stale).status).not.toBe('waiting');
+    expect(one({ ...stale, executionHealth: { ...task.executionHealth!, state: 'waiting', reason: 'open_wait' } }).status).toBe('waiting');
     expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW - 4 * DAY } }).status).toBe('stalled');
     expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW + 1 } }).status).toBe('unknown');
     expect(one({ ...task, report: null }).status).toBe('unknown');

@@ -14,6 +14,7 @@ import { Link } from 'react-router';
 import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitle, readsAsName, workLabel } from '../core/observation';
 import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
 import { readableReportLabel, readableReviewReason } from '../core/observation/readable';
+import { reportedWaitState, type ReportedWaitState } from '../core/observation/reported-wait';
 import { statementText } from '../core/observation/values';
 import { waitPartyLabel } from '../core/observation/wait-party';
 import { humanText } from '../i18n/human-language';
@@ -136,14 +137,14 @@ function GoalValues({ values }: { values?: WorkContractValue[] }) {
   );
 }
 
-function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
+function StructuredWaitsSection({ waits, current }: { waits?: StructuredWaits | null; current: boolean }) {
   const { t, i18n } = useTranslation();
   if (!waits || waits.status !== 'provided' || !waits.items || waits.items.length === 0) return null;
   return (
     <section className="work-detail-section" data-testid="work-structured-waits">
       <div className="work-detail-section-head">
-        <h2 className="work-detail-section-title">{t(waits.contract_matches_current === true ? 'plan.detail.waitsTitle' : 'plan.detail.reportedWaits')}</h2>
-        <span className="work-detail-section-note">{t(waits.contract_matches_current === true ? 'plan.detail.waitsDeclaredNote' : 'plan.detail.waitsNeedReview')}</span>
+        <h2 className="work-detail-section-title">{t(current ? 'plan.detail.waitsTitle' : 'plan.detail.reportedWaits')}</h2>
+        <span className="work-detail-section-note">{t(current ? 'plan.detail.waitsDeclaredNote' : 'plan.detail.waitsNeedReview')}</span>
       </div>
       <ul className="work-detail-list">
         {waits.items.map((item, idx) => {
@@ -316,7 +317,7 @@ function MergedAcceptanceSection({
   );
 }
 
-function ReportRecord({ data }: { data: WorkSnapshotData }) {
+function ReportRecord({ data, currentWait }: { data: WorkSnapshotData; currentWait: boolean }) {
   const { t, i18n } = useTranslation();
   const state = deriveWorkState({ language: i18n.language, readState: 'ready', snapshot: data });
   const report = describeProgressReport(data.observation?.progress, {
@@ -336,13 +337,15 @@ function ReportRecord({ data }: { data: WorkSnapshotData }) {
       {state.next.fullText ? (
         <p className="work-detail-muted">{t('plan.detail.focus.reportedNext')} <span data-reporter-text>{state.next.fullText}</span></p>
       ) : null}
-      <StructuredWaitsSection waits={waits} />
+      <StructuredWaitsSection waits={waits} current={currentWait} />
     </section>
   );
 }
 
 interface ProgressProps {
   query: SnapshotQuery;
+  waitState: ReportedWaitState;
+  finished: boolean;
   project: string;
   hideGoals: boolean;
   overview?: OverviewInput;
@@ -370,6 +373,8 @@ function resolveSnapshotTrustedAt(query: SnapshotQuery, fallback?: number | null
 
 function ProgressTab({
   query,
+  waitState,
+  finished,
   project,
   hideGoals,
   overview,
@@ -392,16 +397,12 @@ function ProgressTab({
   const report = describeProgressReport(progress, {
     language: i18n.language, finished: state.lastReport.finished,
   });
-  const runtimeState = data.runtime?.state ?? data.observation?.runtime?.state;
-  const finished = ['completed', 'verified', 'done'].includes(runtimeState ?? '')
-    || Boolean(data.observation?.runtime?.selected_completion_id) || focus?.status === 'verified';
   const outdated = Boolean(report.contractNote || state.lastReport.staleText);
   const showDelivery = Boolean(finished || hasDeliveredOutcome(data));
   const waits = data.observation?.structured_waits;
-  const currentWaits = !finished && !outdated && waits?.contract_matches_current === true
-    && waits.status === 'provided' ? waits.items?.filter((item) =>
-      !focus?.waits.some((wait) => wait.kind === 'external' && wait.externalParty === item.waiting_on.name
-        && wait.what === item.what)) : null;
+  const visibleWaits = waitState !== 'previous' ? waits?.items?.filter((item) =>
+    !focus?.waits.some((wait) => wait.kind === 'external' && wait.externalParty === item.waiting_on.name
+      && wait.what === item.what)) : null;
   const requiredSpecs = data.required_specs ?? [];
   const specs = requiredSpecs.map((spec, index) =>
     documentTitle(null, spec.path, { language: i18n.language, position: index + 1 }))
@@ -411,13 +412,13 @@ function ProgressTab({
   const unavailable = humanText('reportedContentUnavailable', i18n.language);
   const sentences = [report.summary, ...report.completed.shown, ...report.blockers.shown];
   const summary = sentences.find((text) => text && text !== unavailable) ?? sentences.find(Boolean);
-  const waitShown = currentWaits?.length && waits?.checkpoint_id && waits.checkpoint_id === progress?.checkpoint_id;
+  const waitShown = waitState === 'current' && visibleWaits?.length && waits?.checkpoint_id === progress?.checkpoint_id;
   const action = statementText(progress?.next_action);
   // A wait can coexist with independent work in the same update.
   const nextText = waitShown && action
     ? readableReportLabel(action, i18n.language)
     : state.next.fullText ?? (action && state.next.kind === 'reported' ? t('workPlan.nextStepUnavailable') : null);
-  const repeatsWait = waitShown && currentWaits?.some((item) => item.what === action || item.release_condition === action);
+  const repeatsWait = waitShown && visibleWaits?.some((item) => item.what === action || item.release_condition === action);
   const authoritativeStatus = query.data?.freshness?.authoritative?.status;
   const observedAt = query.data?.freshness?.authoritative?.at_unix_ms;
   // The executor can post new instructions in the same phase after review.
@@ -427,7 +428,7 @@ function ProgressTab({
     && reportPrecedesEvent(progress.reported_at_unix_ms, focus?.reviewDecisionAtUnixMs, observedAt);
   // A work-wide wait can move on while the executor's own last report stays
   // unchanged. Only a later, visible checkpoint can replace its dependency guidance.
-  const beforeWait = !revisionConflict && authoritativeStatus === 'measured' && Boolean(currentWaits?.length)
+  const beforeWait = !revisionConflict && authoritativeStatus === 'measured' && Boolean(visibleWaits?.length)
     && progress?.phase === 'waiting_dependency' && progress.contract_matches_current === true
     && typeof progress.checkpoint_id === 'string' && progress.checkpoint_id.trim() !== ''
     && typeof waits?.checkpoint_id === 'string' && waits.checkpoint_id.trim() !== '' && waits.checkpoint_id !== progress.checkpoint_id
@@ -475,12 +476,12 @@ function ProgressTab({
   return (
     <div className="work-detail-overview">
       {finished ? delivery : focus?.loading ? <Spin /> : focus && (focus.integrationRejection
-        || focus.reviewed?.state === 'rejected' || !currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
+        || focus.reviewed?.state === 'rejected' || !visibleWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
         <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
       {!finished && (mergedConfirmed || hasLiveDeliveryStage) ? delivery : null}
-      {waits && currentWaits?.length
-        ? <StructuredWaitsSection waits={{ ...waits, items: currentWaits }} /> : null}
+      {waits && visibleWaits?.length
+        ? <StructuredWaitsSection waits={{ ...waits, items: visibleWaits }} current={waitState === 'current'} /> : null}
       <div className="work-detail-body">
         <div className="work-detail-stack">
           {showReport || needsReport ? (
@@ -743,6 +744,7 @@ function WorkLessons({ query }: { query: LessonsQuery }) {
 
 function RecordsTab({
   roundId,
+  currentWait,
   snapshot,
   activity,
   lessons,
@@ -750,6 +752,7 @@ function RecordsTab({
   workId,
 }: {
   roundId: string | null;
+  currentWait: boolean;
   snapshot: SnapshotQuery;
   activity: ActivityQuery;
   lessons: LessonsQuery;
@@ -771,7 +774,7 @@ function RecordsTab({
           <ReviewOutcomes project={project} workId={workId} roundId={selected} currentRoundId={currentRoundId} />
         )}
       </section>
-      {snapshot.isSuccess && !roundId ? <ReportRecord data={snapshot.data.result.data} /> : null}
+      {snapshot.isSuccess && !roundId ? <ReportRecord data={snapshot.data.result.data} currentWait={currentWait} /> : null}
       <section className="work-detail-section">
         <h2 className="work-detail-section-title">{t('plan.detail.historySectionTitle')}</h2>
         <History query={activity} project={project} workId={workId} />
@@ -848,7 +851,12 @@ export function WorkDetailPanel({
     );
   }
 
-  const hasServerProgress = Boolean(snapshot.data?.result?.data?.observation?.progress);
+  const data = snapshot.data?.result.data;
+  const hasServerProgress = Boolean(data?.observation?.progress);
+  const runtimeState = data?.runtime?.state ?? data?.observation?.runtime?.state;
+  const finished = ['completed', 'verified', 'done'].includes(runtimeState ?? '')
+    || Boolean(data?.observation?.runtime?.selected_completion_id) || focus?.status === 'verified';
+  const waitState = finished ? 'previous' : reportedWaitState(data?.observation, revisionConflict ? null : snapshot.data?.freshness);
   const boundaryTrustedAt = resolveSnapshotTrustedAt(snapshot, lastTrustedAtUnixMs);
   const handleBoundaryRetry = () => {
     requestFreshProjectRead(project);
@@ -870,6 +878,8 @@ export function WorkDetailPanel({
         >
           <ProgressTab
             query={snapshot}
+            waitState={waitState}
+            finished={finished}
             project={project}
             hideGoals={hideGoals}
             overview={overview}
@@ -900,6 +910,7 @@ export function WorkDetailPanel({
         >
           <RecordsTab
             roundId={reviewRoundId}
+            currentWait={waitState === 'current'}
             snapshot={snapshot}
             activity={activity}
             lessons={lessons}

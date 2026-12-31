@@ -13,10 +13,11 @@ test('live overview maps actual list summaries and preserves missing reasons wit
     version: 1,
     owner: field({ person_id: 'member-maya', display_name: 'Maya' }),
     phase: field('testing'), runtime: field('in_progress'),
+    execution: field({ session_state: 'active', executor_agent_name: 'Development agent', session_matches_executor: true }),
     outcome: field({ summary: 'Sign-in works; checking expiry', completed: ['Sign-in screen'], integration: { state: 'prepared', current_binding: true } }),
     blocker: field({ kind: 'reported', text: 'Waiting for the review environment' }),
     next_action: field('Check interrupted renewal'),
-    report: field({ origin: { actor_name: 'Development agent' }, contract_matches_current: true, stale: false }),
+    report: field({ origin: { actor_name: 'Delivery lead' }, contract_matches_current: true, stale: false }),
   };
   const absent = Object.fromEntries(['owner', 'phase', 'runtime', 'outcome', 'blocker', 'next_action', 'report']
     .map((key) => [key, field(null, key === 'owner' ? 'unassigned' : 'no_session')]));

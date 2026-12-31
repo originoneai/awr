@@ -17,13 +17,14 @@
             "reportedAtUnixMs": 1795088880000
           },
           "phase": "blocked",
-          "agentName": "Claude 桌面（林悦的 Agent）",
+          "agentName": "Claude 桌面",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1795088880000,
           "agentActive": true,
           "integrated": null,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Claude 桌面（林悦的 Agent）"
         },
         {
           "id": "T-104",
@@ -36,13 +37,14 @@
             "reportedAtUnixMs": 1794924000000
           },
           "phase": "waiting_for_answer",
-          "agentName": "Codex（林悦的 Agent）",
+          "agentName": "Codex",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794924000000,
           "agentActive": true,
           "integrated": null,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Codex（林悦的 Agent）"
         },
         {
           "id": "T-107",
@@ -55,13 +57,14 @@
             "reportedAtUnixMs": 1794764400000
           },
           "phase": "delivered",
-          "agentName": "Claude 桌面（林悦的 Agent）",
+          "agentName": "Claude 桌面",
           "runtimeState": "completed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794764400000,
           "agentActive": false,
           "integrated": true,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Claude 桌面（林悦的 Agent）"
         },
         {
           "id": "T-108",
@@ -74,13 +77,14 @@
             "reportedAtUnixMs": 1794844800000
           },
           "phase": "delivered",
-          "agentName": "Claude 桌面（林悦的 Agent）",
+          "agentName": "Claude 桌面",
           "runtimeState": "completed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794844800000,
           "agentActive": false,
           "integrated": true,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Claude 桌面（林悦的 Agent）"
         },
         {
           "id": "T-111",
@@ -119,13 +123,14 @@
             "reportedAtUnixMs": 1795022400000
           },
           "phase": "completed",
-          "agentName": "Claude 桌面（林悦的 Agent）",
+          "agentName": "Claude 桌面",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1795022400000,
           "agentActive": false,
           "integrated": null,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Claude 桌面（林悦的 Agent）"
         },
         {
           "id": "T-101",
@@ -138,13 +143,14 @@
             "reportedAtUnixMs": 1794669000000
           },
           "phase": "delivered",
-          "agentName": "Codex（陈宇的 Agent）",
+          "agentName": "Codex",
           "runtimeState": "completed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794669000000,
           "agentActive": false,
           "integrated": true,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Codex（陈宇的 Agent）"
         },
         {
           "id": "T-102",
@@ -157,13 +163,14 @@
             "reportedAtUnixMs": 1794932400000
           },
           "phase": "ready_for_review",
-          "agentName": "Codex（陈宇的 Agent）",
+          "agentName": "Codex",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794932400000,
           "agentActive": false,
           "integrated": false,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Codex（陈宇的 Agent）"
         },
         {
           "id": "T-105",
@@ -176,13 +183,14 @@
             "reportedAtUnixMs": 1794913200000
           },
           "phase": "changes_requested",
-          "agentName": "Codex（陈宇的 Agent）",
+          "agentName": "Codex",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794913200000,
           "agentActive": false,
           "integrated": false,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Codex（陈宇的 Agent）"
         },
         {
           "id": "T-109",
@@ -195,13 +203,14 @@
             "reportedAtUnixMs": 1794999600000
           },
           "phase": "ready_for_review",
-          "agentName": "Codex（陈宇的 Agent）",
+          "agentName": "Codex",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794999600000,
           "agentActive": false,
           "integrated": false,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Codex（陈宇的 Agent）"
         },
         {
           "id": "T-110",
@@ -214,13 +223,14 @@
             "reportedAtUnixMs": 1795012200000
           },
           "phase": "ready_for_review",
-          "agentName": "Codex（陈宇的 Agent）",
+          "agentName": "Codex",
           "runtimeState": "claimed",
           "started": true,
           "lastCheckpointAtUnixMs": 1795012200000,
           "agentActive": false,
           "integrated": false,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Codex（陈宇的 Agent）"
         },
         {
           "id": "T-106",
@@ -244,13 +254,14 @@
             "reportedAtUnixMs": 1794481200000
           },
           "phase": "delivered",
-          "agentName": "Claude 桌面（许宁的 Agent）",
+          "agentName": "Claude 桌面",
           "runtimeState": "completed",
           "started": true,
           "lastCheckpointAtUnixMs": 1794481200000,
           "agentActive": false,
           "integrated": true,
-          "externalWait": null
+          "externalWait": null,
+          "reporterName": "Claude 桌面（许宁的 Agent）"
         }
       ]
     },

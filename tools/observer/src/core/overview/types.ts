@@ -76,6 +76,8 @@ export interface OverviewTask {
   ownerPersonId?: string | null;
   /** Display name disclosed on this work alone, bound to its recorded owner. */
   ownerLabel?: PersonRef;
+  /** A delivery report can come from someone other than the assigned agent. */
+  reporterName?: string | null;
   agentName?: string | null;
   /** Explicit rollup scopes; an omitted scope remains unknown. */
   projectId?: string | null;

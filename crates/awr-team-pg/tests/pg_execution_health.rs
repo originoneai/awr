@@ -281,10 +281,22 @@ async fn reclaiming_in_the_same_session_keeps_history_but_starts_without_a_repor
         assert!(summary[key]["value"].is_null(), "{key}");
     }
     assert_eq!(summary["external_wait"]["value"]["party"], "Customer");
+    assert_eq!(summary["external_wait"]["value"]["stale"], false);
     assert_eq!(
         summary["external_wait"]["as_of_unix_ms"],
         released["progress"]["reported_at_unix_ms"]
     );
+    // The original report can age independently of the new claimant's session.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.checkpoints SET created_at=now()-interval '20 minutes'
+        WHERE session_id='session-a' AND progress_json IS NOT NULL",
+        )
+        .await
+        .unwrap();
+    let history = list_item(&store).await;
+    assert_eq!(history["summary"]["external_wait"]["value"]["stale"], true);
+    assert!(history["summary"]["report"]["value"].is_null());
     let mut q = query("work.snapshot");
     q.work_id = Some("a".into());
     let snap = store.query(TENANT, PROJECT, A, q).await.unwrap();

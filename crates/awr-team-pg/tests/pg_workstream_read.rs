@@ -1086,6 +1086,172 @@ async fn list_summaries_match_snapshots_and_keep_latest_actual_report() {
 }
 
 #[tokio::test]
+async fn list_summaries_select_confirmed_delivery_report_without_reassigning_executor() {
+    let (_guard, admin, _, store) = setup().await;
+    // The supervisor reports the outcome while the developer still holds the lease.
+    admin.batch_execute(r#"
+        UPDATE awr_team.actors SET display_name='Supervisor' WHERE id='agent';
+        INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
+            VALUES('reader-tenant','dev-agent','agent','Developer','active');
+        INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+            VALUES('reader-tenant','reader-project','dev-agent','worker');
+        INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+            VALUES('reader-tenant','reader-project','responsible','Maya','active');
+        INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+            VALUES('reader-tenant','reader-project','dev-binding','responsible','dev-agent','active');
+        INSERT INTO awr_team.task_responsibilities(tenant_id,project_id,work_id,owner_person_id,
+            executor_kind,executor_person_id,executor_agent_id,executor_binding_id,version)
+            VALUES('reader-tenant','reader-project','a','responsible','agent_run','responsible','dev-agent','dev-binding',1);
+        INSERT INTO awr_team.work_runtime(tenant_id,project_id,scope_id,work_id,state,last_fence)
+            VALUES('reader-tenant','reader-project','main','a','in_progress',1)
+            ON CONFLICT (tenant_id,project_id,scope_id,work_id) DO UPDATE SET state='in_progress',last_fence=1;
+        INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,
+            conversation_id,state,workstream_id,ownership_version,latest_checkpoint_id)
+            SELECT tenant_id,project_id,'dev-session',scope_id,work_id,'dev-agent','dev-client',
+                'implementation','active',workstream_id,ownership_version,'dev-report'
+            FROM awr_team.sessions WHERE id='session-a';
+        INSERT INTO awr_team.claims(tenant_id,project_id,id,scope_id,work_id,session_id,actor_id,
+            fence,acquired_at,expires_at,state,workstream_id,ownership_version,coordinator_epoch)
+            SELECT tenant_id,project_id,'dev-claim',scope_id,work_id,id,actor_id,1,
+                now()-interval '5 minutes',now()+interval '1 hour','active',workstream_id,ownership_version,'epoch-a'
+            FROM awr_team.sessions WHERE id='dev-session';
+        INSERT INTO awr_team.checkpoints(tenant_id,project_id,id,session_id,context_hash,contract_hash,
+            observed_revision,next_action,open_loops_json,created_at)
+            SELECT tenant_id,project_id,'dev-report','dev-session','context',contract_hash,2,
+                'Request review','[]',now()-interval '2 minutes' FROM awr_team.work_contracts WHERE work_id='a';
+        UPDATE awr_team.checkpoints SET contract_hash=(SELECT contract_hash FROM awr_team.work_contracts WHERE work_id='a'),
+            observed_revision=3,created_at=now(),next_action='Notify the customer',
+            progress_json='{"phase":"delivered","summary":"Renewal verified","completed":["Renewal delivered"],"blockers":[]}'
+            WHERE id='cp-session-a';
+        INSERT INTO awr_team.completion_receipts(tenant_id,project_id,id,work_id,scope_id,contract_hash,
+            result_digest,dependency_binding_hash,evidence_bundle_hash,policy,approved_by_json)
+            SELECT tenant_id,project_id,receipt,work_id,scope_id,
+                CASE WHEN receipt='accepted' THEN contract_hash ELSE 'old-contract' END,
+                'result','dependencies','evidence','review','[]'
+            FROM awr_team.work_contracts CROSS JOIN (VALUES ('accepted'),('superseded')) AS receipts(receipt)
+            WHERE work_id='a';
+    "#).await.unwrap();
+    let summary = || async {
+        let page = store
+            .query(TENANT, PROJECT, A, query("work.list"))
+            .await
+            .unwrap();
+        work_item(&page, "a")["summary"].clone()
+    };
+    let silent = summary().await;
+    assert!(silent["report"]["value"].is_null());
+    assert!(silent["phase"]["value"].is_null());
+
+    admin.batch_execute(r#"UPDATE awr_team.checkpoints SET
+        progress_json='{"phase":"blocked","summary":"Awaiting review","completed":["Renewal implemented"],"blockers":["Review pending"]}'
+        WHERE id='dev-report'"#).await.unwrap();
+    let mut q = query("work.observe");
+    q.work_id = Some("a".into());
+    let observed = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    let developer = &observed["data"]["current_progress"];
+    assert_eq!(developer["origin"]["actor_id"], "dev-agent");
+    let assert_report = |item: &Value, report: &Value| {
+        assert_eq!(item["report"]["value"]["origin"], report["origin"]);
+        assert_eq!(item["report"]["value"]["contract_matches_current"], true);
+        assert_eq!(item["phase"]["value"], report["phase"]);
+        assert_eq!(item["outcome"]["value"]["summary"], report["summary"]);
+        assert_eq!(item["outcome"]["value"]["completed"], report["completed"]);
+        assert_eq!(item["next_action"]["value"], report["next_action"]);
+        assert_eq!(item["blocker"]["value"]["text"], report["blockers"][0]);
+        for field in ["report", "phase", "outcome", "next_action"] {
+            assert_eq!(
+                item[field]["as_of_unix_ms"], report["reported_at_unix_ms"],
+                "{field}"
+            );
+        }
+    };
+    let pending = summary().await;
+    assert_report(&pending, developer);
+    assert_eq!(
+        pending["blocker"]["as_of_unix_ms"],
+        developer["reported_at_unix_ms"]
+    );
+
+    // A terminal state with a receipt from another contract is not confirmation.
+    admin.batch_execute("UPDATE awr_team.work_runtime SET state='completed',selected_completion_id='superseded' WHERE work_id='a'").await.unwrap();
+    let unconfirmed = summary().await;
+    assert!(unconfirmed["completion"]["value"].is_null());
+    assert_report(&unconfirmed, developer);
+
+    admin
+        .batch_execute(
+            "UPDATE awr_team.work_runtime SET selected_completion_id='accepted' WHERE work_id='a'",
+        )
+        .await
+        .unwrap();
+    let completed = store.query(TENANT, PROJECT, A, q).await.unwrap();
+    let data = &completed["data"];
+    assert_eq!(data["claim"]["lease_live"], true);
+    assert_eq!(data["current_progress"]["origin"], developer["origin"]);
+    assert_eq!(data["progress"]["origin"]["actor_name"], "Supervisor");
+    assert_eq!(data["progress"]["phase"], "delivered");
+    let delivered = summary().await;
+    assert_eq!(delivered["completion"]["value"]["receipt_id"], "accepted");
+    assert_report(&delivered, &data["progress"]);
+    assert!(delivered["blocker"]["value"].is_null());
+    assert!(delivered["blocker"]["as_of_unix_ms"].is_null());
+    let execution = &delivered["execution"]["value"];
+    assert_eq!(execution["executor_agent_name"], "Developer");
+    assert_eq!(execution["session_matches_executor"], true);
+    assert_eq!(
+        execution["last_checkpoint_at_unix_ms"],
+        developer["reported_at_unix_ms"]
+    );
+    assert_eq!(execution, &pending["execution"]["value"]);
+
+    // A later wall clock cannot promote an earlier revision or a different contract.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.checkpoints SET observed_revision=1 WHERE id='cp-session-a'",
+        )
+        .await
+        .unwrap();
+    assert_report(&summary().await, developer);
+    admin.batch_execute("UPDATE awr_team.checkpoints SET observed_revision=3,contract_hash='old-contract' WHERE id='cp-session-a'").await.unwrap();
+    assert_report(&summary().await, developer);
+    admin
+        .batch_execute("UPDATE awr_team.checkpoints SET progress_json=NULL WHERE id='dev-report'")
+        .await
+        .unwrap();
+    assert!(summary().await["report"]["value"].is_null());
+
+    // With the lease released the newest session belongs to a different actor.
+    admin
+        .batch_execute("UPDATE awr_team.claims SET state='released' WHERE id='dev-claim'")
+        .await
+        .unwrap();
+    let released = summary().await;
+    assert_eq!(
+        released["report"]["value"]["contract_matches_current"],
+        false
+    );
+    assert_eq!(released["report"]["value"]["stale"], true);
+    let execution = &released["execution"]["value"];
+    assert_eq!(execution["executor_agent_name"], "Developer");
+    assert_eq!(execution["session_matches_executor"], false);
+    assert_eq!(
+        execution["last_checkpoint_at_unix_ms"],
+        data["progress"]["reported_at_unix_ms"]
+    );
+
+    // An actor identifier must never serve as a public display name.
+    admin
+        .batch_execute("UPDATE awr_team.actors SET display_name=id WHERE id='dev-agent'")
+        .await
+        .unwrap();
+    assert!(summary().await["execution"]["value"]["executor_agent_name"].is_null());
+    let mut q = query("work.observe");
+    q.work_id = Some("a".into());
+    let hidden = store.query(TENANT, PROJECT, A, q).await.unwrap();
+    assert!(hidden["data"]["responsibility"]["executor_agent_name"].is_null());
+}
+
+#[tokio::test]
 async fn list_summaries_report_execution_liveness_of_the_session_of_record() {
     let (_guard, admin, _, store) = setup().await;
     admin

@@ -12,7 +12,9 @@ still tolerate its absence from older services:
   "execution": {
     "value": {
       "session_state": "active",
-      "last_checkpoint_at_unix_ms": 1795088880000
+      "last_checkpoint_at_unix_ms": 1795088880000,
+      "executor_agent_name": "Build assistant",
+      "session_matches_executor": true
     },
     "as_of_unix_ms": 1795089600000,
     "reason": null
@@ -38,7 +40,8 @@ When no session exists, the field is:
 
 | Aspect | Definition |
 | --- | --- |
-| Value shape | `session_state` (`active` or `ended`) plus `last_checkpoint_at_unix_ms` (integer or `null`), or an explicit `no_session` absence. |
+| Assigned agent | `executor_agent_name` carries the display name from current responsibility, or `null` when unavailable. |
+| Session attribution | `session_matches_executor` is true only when the selected session belongs to that agent. Older services may omit both attribution fields. |
 | Selected session | The same session of record as `work.observe`, restricted to the work's current ownership version: a session holding a live claim first, then an active session, then the latest checkpoint, then the newer session id. The ownership join matches scope, work, workstream and `ownership_version`. |
 | Session state | The selected session's `sessions.state`; only `active` reads as `active`. `ended`, `interrupted` and `incomplete` all read as `ended`. |
 | Last checkpoint time | `created_at` of the selected session's latest checkpoint, from the session's `latest_checkpoint_id` pointer. Checkpoint contents stay unread. |
@@ -48,15 +51,20 @@ When no session exists, the field is:
 ## Why the field stays within the read boundary
 
 The summary is already filtered to works the reader may read; this field adds
-only two facts inside that boundary: whether a session is currently live, and
-when it last checkpointed. It carries no session, client, conversation or
+the selected session's activity and the work's assigned agent within that
+boundary. It carries no session, client, conversation or
 actor identifier, no checkpoint content, and no claim or lease state. Reading
 it grants no execution permission; agent readers' delegation scope is
 unchanged. A hidden work stays absent, with or without this field.
 
 ## Observer adaptation
 
-The bridge maps `active` to `agentActive: true`. It maps `ended` and the explicit `no_session` absence to `agentActive: false`.
+The bridge keeps the report author separate from the assigned agent. For a
+named executor it attributes activity only when `session_matches_executor` is
+true. It also omits another agent's checkpoint time from that activity.
+With a matching session, or an older response that provides only session
+activity, `active` maps to true and `ended` to false. An explicit `no_session`
+maps to false. The bridge leaves an unknown agent unnamed.
 
 If `execution` is absent, the bridge leaves `agentActive` unset. The derivation then keeps Agent activity unknown. The bridge must not substitute report timestamps, checkpoint timestamps, claims, or audit events for this fact.
 

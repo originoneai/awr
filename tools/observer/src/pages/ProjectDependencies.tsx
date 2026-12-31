@@ -325,14 +325,13 @@ function ProjectHandoffsView({
     };
   });
 
-  // The bridge takes agentName from the report. Session activity does not identify its author.
   function reporter(task: DerivedTask, index: number) {
     const source = reportSources?.[index];
     const unknown = t('projectDependencies.handoffs.reporterUnknown');
-    if (!task.id || !source?.report || source.projectId !== project || source.id !== task.id || !task.agentName) {
+    if (!task.id || !source?.report || source.projectId !== project || source.id !== task.id || !source.reporterName) {
       return <span className="project-deps-dim">{unknown}</span>;
     }
-    return safePersonName(workbenchAgentName(task.agentName, ''), language, unknown);
+    return safePersonName(workbenchAgentName(source.reporterName, ''), language, unknown);
   }
 
   const responsibilityRows: DataTableRow[] = tasks.map((task, idx) => ({

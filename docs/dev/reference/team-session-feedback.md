@@ -127,14 +127,18 @@ dispatch note stays in `progress` while the new assignee begins work. For
 current work, fall back to `progress` only when `current_progress` is absent,
 as on an older server or when the selected session has no live claim.
 
-The phase, reported outcome, blocker, next action and report attribution in
-`work.list` follow the same selection. Guidance and inbox reminders use it too.
+For open work, the phase, reported outcome, blocker, next action and report
+attribution in `work.list` and `work.search` use this selection. Guidance and
+inbox reminders keep the current attempt's scope.
 `structured_waits` and the list's `external_wait` keep the existing report scope
-and timestamps. An open user question still applies to the whole work item.
+and timestamps. The list marks external waits with their own report's
+`stale` flag. The web overview excludes expired self-reports and completed
+work from current external blockers. An open user question still applies
+to the whole work item.
 
-In the web detail view, a supervisor can record delivery before the author's
-claim expires. Once the work is completed with a selected receipt, the view
-can show the latest authorized report for the same contract at or after the
+A supervisor can record delivery before the author's claim expires. Once
+the work is completed with a selected receipt for its current contract, list,
+search and web detail can show the latest authorized report at or after the
 claim report's revision. The reporter and time come from that report. The
 assignee and claim history stay unchanged. Reopening the work restores the
 current attempt's reporting rules. A valid upstream delivery alone does not

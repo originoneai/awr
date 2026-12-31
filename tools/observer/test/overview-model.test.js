@@ -216,6 +216,53 @@ function respondFor(project, perReadDelayMs = 0) {
 const nonSession = (state) => state.calls.filter((query) => query.op !== 'session');
 const reviewIds = (state) => state.calls.filter((query) => query.op === 'review.rounds').map((query) => query.work_id);
 
+test('only a current work-wide external wait can be shown as an open blocker', () => {
+  const read = (state, stale) => overviewTaskFromList({
+    work_id: WORK, summary: {
+      version: 1, runtime: field(state),
+      report: field({ contract_matches_current: true, stale: true }),
+      external_wait: field({ party: 'Supplier', since_unix_ms: AT - 5000, stale }),
+    },
+  }, 'portal', STREAM);
+  assert.equal(read('claimed', false).externalWait.party, 'Supplier');
+  assert.equal(read('claimed', true).externalWait, undefined);
+  assert.equal(read('completed', false).externalWait, null);
+  assert.equal(read('completed', undefined).externalWait, null);
+});
+
+test('a delivery report identifies its author independently of the assigned agent and selected session', () => {
+  const read = (execution, reportReason = null) => overviewTaskFromList({
+    work_id: WORK, summary: {
+      version: 1, runtime: field('completed'),
+      report: { ...field({ origin: { actor_name: 'Release lead' }, contract_matches_current: true }), reason: reportReason },
+      execution,
+    },
+  }, 'portal', STREAM);
+  const assigned = { session_state: 'active', executor_agent_name: 'Build helper', session_matches_executor: true };
+  const done = read(field(assigned));
+  assert.equal(done.reporterName, 'Release lead');
+  assert.equal(done.agentName, 'Build helper');
+  assert.equal(done.agentActive, true);
+  const other = read(field({ ...assigned, session_matches_executor: false }));
+  assert.equal(other.agentName, 'Build helper');
+  assert.equal(other.agentActive, undefined);
+  const unnamed = read(field({
+    executor_agent_name: null, session_matches_executor: false,
+    session_state: 'active', last_checkpoint_at_unix_ms: AT,
+  }));
+  assert.equal(unnamed.agentActive, undefined);
+  assert.equal(unnamed.lastCheckpointAtUnixMs, undefined);
+  assert.equal(unnamed.agentName, undefined);
+  assert.equal(unnamed.reporterName, 'Release lead');
+  assert.equal(read(field({ session_state: 'active' })).agentActive, true);
+  assert.equal(read(field(assigned), 'permission_restricted').reporterName, undefined);
+  assert.equal(read({ value: assigned, reason: 'permission_restricted' }).agentName, undefined);
+  for (const session of [undefined, field({ session_state: 'active' }), field(null)]) {
+    assert.equal(read(session).reporterName, 'Release lead');
+    assert.equal(read(session).agentName, undefined);
+  }
+});
+
 test('overview-model composes canonical facts from real extracts without inventing absent facts', async (t) => {
   const { call, state } = await modelFixture(t);
   const result = await call();
@@ -227,7 +274,8 @@ test('overview-model composes canonical facts from real extracts without inventi
   assert.equal(task.title, REAL_OVERVIEW.works[0].title);
   assert.equal(task.report.completed, false);
   assert.equal(task.report.reportedAtUnixMs, REPORT.reported_at_unix_ms);
-  assert.equal(task.agentName, REPORT.origin.actor_name);
+  assert.equal(task.reporterName, REPORT.origin.actor_name);
+  assert.equal(task.agentName, undefined, 'no executor was identified by this server');
   assert.equal(task.started, true);
   for (const fieldName of ['ownerPersonId', 'acceptance', 'integrated', 'externalWait', 'verifiedAtUnixMs', 'agentActive']) {
     assert.equal(Object.hasOwn(task, fieldName), false, `${fieldName} was absent from the real extracts`);
