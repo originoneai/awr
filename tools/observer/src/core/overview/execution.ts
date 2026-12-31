@@ -24,6 +24,14 @@ export function awaitingProgressReport(health?: ExecutionHealth | null) {
   return health?.state === 'unknown' && health.reason === 'awaiting_progress_report';
 }
 
+/** The health summary can repeat a stale report. A later wait cannot come from that report. */
+export function staleReportedWait(task: OverviewTask, nowUnixMs: number) {
+  const health = task.executionHealth;
+  return task.report?.stale === true && health?.state === 'waiting'
+    && ['structured_wait', 'reported_blocker', 'reported_dependency', 'reported_ready'].includes(health.reason ?? '')
+    && !reportPrecedesEvent(task.report.reportedAtUnixMs, health.wait_since_unix_ms, nowUnixMs);
+}
+
 /** A failed merge can still need attention after the executor releases the task. */
 export function awaitingIntegrationRepair(task: OverviewTask) {
   return task.integrationRejected === true && task.integrated === false

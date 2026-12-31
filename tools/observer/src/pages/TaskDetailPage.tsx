@@ -158,12 +158,16 @@ export function resolveTaskStatus({
   if (RETURNED_REVIEW_STATES.has(snapshotReviewState)) return 'returned';
 
   const progress = snapshot?.observation?.progress;
-  const progressPhase = typeof progress?.phase === 'string' ? progress.phase.trim().toLowerCase() : '';
+  // A historical self-report cannot fill a gap in the current overview.
+  const currentReport = progress?.stale !== true && progress?.contract_matches_current !== false
+    && waitFreshness !== null && (!waitFreshness || (waitFreshness.authoritative.status === 'measured'
+      && !['failed', 'stale'].includes(waitFreshness.report_received.status)));
+  const progressPhase = currentReport && typeof progress?.phase === 'string' ? progress.phase.trim().toLowerCase() : '';
   if (progressPhase === 'changes_requested' || progressPhase === 'returned') return 'returned';
   if (progressPhase === 'ready_for_review' || progressPhase === 'in_review') return 'review';
 
   const activeWait = derivedOverview?.waits.find((wait) => wait.task.id === workId) ?? null;
-  const reportedAtRaw = progress?.reported_at_unix_ms;
+  const reportedAtRaw = currentReport ? progress?.reported_at_unix_ms : null;
   const reportedAt = typeof reportedAtRaw === 'number' && Number.isFinite(reportedAtRaw) ? reportedAtRaw : null;
   const stalledAfterMs = Math.max(0, stalledAfterDays) * DAY_MS;
 
@@ -187,10 +191,7 @@ export function resolveTaskStatus({
     return 'waiting';
   }
 
-  if (progress?.stale !== true && progress?.contract_matches_current !== false && waitFreshness !== null
-    && (!waitFreshness || (waitFreshness.authoritative.status === 'measured'
-      && !['failed', 'stale'].includes(waitFreshness.report_received.status)))
-    && (progressPhase === 'waiting_for_answer' || progressPhase === 'waiting_user' || progressPhase === 'waiting_dependency' || progressPhase === 'blocked')) {
+  if (['waiting_for_answer', 'waiting_user', 'waiting_dependency', 'blocked'].includes(progressPhase)) {
     return 'waiting';
   }
   if (progressPhase === 'in_progress' || progressPhase === 'implementing' || progressPhase === 'testing') {

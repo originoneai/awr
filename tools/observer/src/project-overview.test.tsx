@@ -308,7 +308,7 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(goals.textContent).not.toMatch(/独立复核|模拟成员/);
     expect(screen.queryByTestId('project-simulated-completions')).toBeNull();
     expect(screen.getByText('Early launch').closest('details')?.open).toBe(false);
-    expect(await screen.findByRole('button', { name: /订单页面联调.*已等待至少一天/ })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /订单页面联调.*距开始等待已过一天.*是否还需跟进/ })).toBeTruthy();
   });
 
   it.each(['zh-CN', 'en-US'])('explains simulated completions without using a goal preview to count reviewers in %s', async (language) => {
