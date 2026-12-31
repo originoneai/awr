@@ -355,6 +355,144 @@ async fn lost_source_write_reply_blocks_new_generations_until_fenced_recovery() 
     );
 }
 
+const SOURCE_WRITES: &str =
+    "SELECT count(*) FROM awr_team.events WHERE event_type='delivery.source.write'";
+
+async fn expire_after_committed_source_write(
+    f: &Fixture,
+    fail_confirmation: bool,
+) -> (DeliverySyncLease, Value) {
+    let lease = take(f, &intent(f, "source").await, "first-claim", "worker-a").await;
+    let publication = f
+        .store
+        .prepare_sync_source(TENANT, PROJECT, A, &lease, 60)
+        .await
+        .unwrap();
+    let written = f
+        .store
+        .write_sync_source(TENANT, PROJECT, A, &lease)
+        .await
+        .unwrap();
+    assert_eq!(written["data"]["phase"], "source_written");
+    if fail_confirmation {
+        let ledger = f.root.join("ledger.yaml");
+        let held = f.root.join("ledger.held");
+        std::fs::rename(&ledger, &held).unwrap();
+        let failed = f
+            .store
+            .confirm_sync_source(TENANT, PROJECT, A, &lease)
+            .await;
+        std::fs::rename(held, ledger).unwrap();
+        let failed = failed.unwrap();
+        assert_eq!(failed["data"]["phase"], "failed");
+        assert_eq!(failed["data"]["failure_code"], "source_unavailable");
+    }
+    let pending = f.status().await;
+    assert_eq!(
+        pending["pending_publication_id"],
+        publication.publication_id
+    );
+    assert_eq!(
+        pending["history"][0]["phase"],
+        if fail_confirmation {
+            "failed"
+        } else {
+            "source_written"
+        }
+    );
+    assert_eq!(pending["history"][0]["source_written_observed"], true);
+    assert_eq!(pending["source_synchronized"], false);
+    assert_eq!(count(f, SOURCE_WRITES).await, 1);
+
+    // The worker stopped after committing the write but before confirming it.
+    expire(f, &lease).await;
+    f.admin.execute(
+        "UPDATE awr_team.delivery_source_publications SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        &[&publication.publication_id],
+    ).await.unwrap();
+    (lease, pending)
+}
+
+#[tokio::test]
+async fn takeover_confirms_committed_source_write_without_a_second_write_event() {
+    for fail_confirmation in [false, true] {
+        let f = setup_publisher().await;
+        let (old, pending) = expire_after_committed_source_write(&f, fail_confirmation).await;
+        let landed = f.bytes();
+        let ledger = f.root.join("ledger.yaml");
+        let modified = ledger.metadata().unwrap().modified().unwrap();
+        let next = take(&f, &row(&f, &old).await, "recover", "worker-b").await;
+        assert_eq!(next.fence(), "2");
+        assert!(matches!(
+            f.store
+                .process_sync_intent(TENANT, PROJECT, A, &old, 60)
+                .await,
+            Err(PgError::StaleFence)
+        ));
+        let result = f
+            .restarted()
+            .process_sync_intent(TENANT, PROJECT, A, &next, 60)
+            .await
+            .unwrap();
+        assert_eq!(result["data"]["phase"], "confirmed");
+        assert_eq!(
+            result["data"]["publication_id"],
+            pending["pending_publication_id"]
+        );
+        assert_eq!(row(&f, &next).await["state"], "succeeded");
+        assert_eq!(f.status().await["source_synchronized"], true);
+        assert_eq!(f.bytes(), landed);
+        assert_eq!(ledger.metadata().unwrap().modified().unwrap(), modified);
+        assert_eq!(
+            count(&f, SOURCE_WRITES).await,
+            1,
+            "recovered from {}",
+            pending["history"][0]["phase"]
+        );
+        assert_eq!(
+            count(
+                &f,
+                "SELECT count(*) FROM awr_team.delivery_source_publications"
+            )
+            .await,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn takeover_rechecks_committed_source_write_and_preserves_a_later_ledger_edit() {
+    let f = setup_publisher().await;
+    let (old, pending) = expire_after_committed_source_write(&f, false).await;
+    let mut edited = f.bytes();
+    edited.extend_from_slice(b"\n# Retain the revised delivery notes.\n");
+    std::fs::write(f.root.join("ledger.yaml"), &edited).unwrap();
+
+    let next = take(&f, &row(&f, &old).await, "review-drift", "worker-b").await;
+    let result = f
+        .restarted()
+        .process_sync_intent(TENANT, PROJECT, A, &next, 60)
+        .await
+        .unwrap();
+    assert_eq!(result["data"]["phase"], "conflict");
+    assert_eq!(result["data"]["failure_code"], "source_drift");
+    assert_eq!(f.bytes(), edited);
+    let status = f.status().await;
+    assert_eq!(status["source_synchronized"], false);
+    assert_eq!(status["history"][0]["phase"], "conflict");
+    assert_eq!(status["history"][0]["confirmation"], Value::Null);
+    assert_ne!(row(&f, &next).await["state"], "succeeded");
+    // Renewal advances the fence only. No new source version was confirmed.
+    for key in [
+        "metadata_revision",
+        "confirmed_fingerprint",
+        "pending_publication_id",
+    ] {
+        assert_eq!(status[key], pending[key], "{key}");
+    }
+    assert_eq!(count(&f, SOURCE_WRITES).await, 1);
+}
+
 #[tokio::test]
 async fn concurrent_observation_and_source_preparation_cannot_strand_a_journal() {
     let f = setup_publisher().await;
