@@ -454,11 +454,47 @@ export function readableReportLabel(raw: string, language: string): string | nul
   return !containsDiagnosticContent(raw) && projected === verificationWords(prose, zh) ? projected : null;
 }
 
+// A single relative source location can precede an independent review note.
+// Admit only complete, plain sentences after it. Never strip a second location
+// or a diagnostic clause from the note itself.
+const REVIEW_LOCATION = /^(?:[\w-]+\/)+[\w-]+(?:\.[\w-]+)*\.(?:[cm]?[jt]sx?|css|html|py|rs|go):[1-9]\d{0,7} +/iu;
+const REVIEW_SENTENCES = /^\p{L}(?:[\p{L}\p{M}\p{N} ,;'()?!，、；。！？（）“”‘’]|\.(?= ))+[。！？.!?]$/u;
+const REVIEW_COMMAND = /\b(?:npm|pnpm|npx|yarn|node|python3?|cargo|git|curl|wget|sudo|echo|bash|sh|zsh|powershell|docker|podman|kubectl|ssh)\b/iu;
+const REVIEW_DIAGNOSTIC = /\b(?:https? +\d{3}|sha(?:1|256)?|debug|traceback|errno|syscall|unauthorized)\b/iu;
+const REVIEW_AUTH = /\b(?:basic +[a-z0-9]{8,}|bearer|authorization|cookies?|credentials?|(?:access|refresh|auth|session)?tokens?)\b|授权头|认证头|令牌|凭据/iu;
+const REVIEW_SECRET = /\b(?:(?:api|access|private|signing) *keys?|(?:client)?secrets?|passphrases?|passwd|pwd|(?:access|login|verification|security|one *time|recovery) *codes?|(?:pin|otp)s?\d*)\b|口令|密钥|秘钥|(?:验证|动态|登录|安全|授权|恢复)码/iu;
+// A validation finding must be plain prose throughout, including any follow-up
+// sentence. Reject values, digits, quotes and input descriptions anywhere in it.
+const PASSWORD_TERM = /密 *[码碼]|pass *(?:word|code)/iu;
+const PASSWORD_PROSE = /^(?:[\p{Script=Han}，、；]+[。！？]|[A-Z]?[a-z]+(?:[ ,;]+[A-Z]?[a-z]+)*[.!?])$/u;
+const PASSWORD_DETAIL = /\p{N}|[零一二三四五六七八九十]{2,}|(?:输|填|键|录)入|填写|粘贴|值|内容|文本|明文|字符|实际|示例|样例|\b(?:inputs?|values?|entries|entry|contents?|text|strings?|examples?|samples?|data|actual|supplied|provided|entered|typed)\b/iu;
+const PASSWORD_CHECK = /密码(?:校验|验证|检查)(?=未|失败|缺失|异常)|\bpassword (?:validation|checks?) (?=failed\b|fails\b|is missing\b)/giu;
+const PASSWORD_CATEGORY = /(?:放行|接受|拒绝|拦截)(?:弱|无效|过短的?)?密码(?=[。！？；，或且并])|\b(?:short|weak|invalid|empty|blank) passwords?(?=[.,;!?])/giu;
+
+function unsafePasswordReview(text: string): boolean {
+  if (!PASSWORD_TERM.test(text)) return false;
+  if (!text.split(/(?<=[。！？.!?]) */u).every((sentence) => PASSWORD_PROSE.test(sentence))) return true;
+  // Only a description of absent input carries no value. These substitutions
+  // are for classification only and never alter the displayed finding.
+  const rest = text.replace(/空白?输入(?=[，。！？、；])/gu, ' ')
+    .replace(PASSWORD_CHECK, ' ').replace(PASSWORD_CATEGORY, ' ');
+  return PASSWORD_DETAIL.test(rest) || PASSWORD_TERM.test(rest);
+}
+
+function plainLocatedReview(text: string): boolean {
+  return REVIEW_SENTENCES.test(text) && !REVIEW_COMMAND.test(text) && !REVIEW_DIAGNOSTIC.test(text)
+    && !REVIEW_AUTH.test(text) && !REVIEW_SECRET.test(text) && !unsafePasswordReview(text)
+    && ![...text.matchAll(REVISION)].some(([, , id]) => /[a-f]/i.test(id) && /\d/.test(id));
+}
+
 // Review notes can mix instructions with copied diagnostic output. Only show
 // a self-contained explanation: removing a clause could reverse a restriction.
 export function readableReviewReason(value: unknown, language: string): string | null {
   if (typeof value !== 'string') return null;
-  const text = value.trim();
+  const raw = value.trim();
+  const location = REVIEW_LOCATION.exec(raw);
+  const text = location ? raw.slice(location[0].length) : raw;
+  if (location && !plainLocatedReview(text)) return null;
   const systemError = /\b(?:errno|syscall)\s*(?:[:=]|-?\d)|\bE(?:[A-Z0-9_]{3,}(?=:)|ACCES|PERM|NOENT|ADDRINUSE|CONN[A-Z]+|TIMEDOUT)\b/u;
   if (!text || HTTP_ENDPOINT.test(text) || systemError.test(text)) return null;
   const prose = /https?:\/\//i.test(text) ? text : filterExampleWords(text, language.toLowerCase().startsWith('zh'));

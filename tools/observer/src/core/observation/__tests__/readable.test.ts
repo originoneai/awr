@@ -23,6 +23,71 @@ describe('waiting for a decision', () => {
 });
 
 describe('review explanations', () => {
+  it.each([
+    ['zh-CN', 'src/forms.ts:24', '收货地址为空时仍允许提交订单。'],
+    ['zh-CN', 'src/validation.js:18', '密码校验未覆盖空白输入，可能放行弱密码或遗漏提示。'],
+    ['en-US', 'src/validation.js:22', 'The form accepts a short password. Block invalid submissions.'],
+    ['zh-CN', 'src/validation.js:27', '校验条件缺失时系统可能放行密码或跳过警示。'],
+    ['en-US', 'src/validation.js:36', 'Password validation failed. Do not approve this form.'],
+    ['zh-CN', 'src/login.js:17', '密码检查异常，系统仍然接受弱密码。'],
+    ['en-US', 'src/login.js:18', '密码校验失败。Do not approve this form.'],
+    ['en-US', 'src/login.js:17', 'Password checks failed. The form accepts a weak password.'],
+    ['zh-CN', 'src/delivery.js:53', '已取消的订单仍然发货。仓库确认前不得退款。'],
+    ['en-US', 'web/components/cart.tsx:107', 'An empty address is accepted. Do not dispatch until it is verified.'],
+  ])('keeps a complete business reason after a leading source location in %s', (language, location, reason) => {
+    expect(readableReviewReason(reason, language)).toBe(reason);
+    expect(readableReviewReason(location + ' ' + reason, language)).toBe(reason);
+  });
+
+  it.each([
+    '/tmp/forms.js:24', 'C:\\app\\forms.js:24', '../src/forms.js:24', 'app/../forms.js:24',
+    'https://example.org/src/forms.js:24', 'src/forms.js:24:5', 'src/forms.js:0',
+    'at submit (src/forms.js:24)', 'ERROR src/forms.js:24', 'src/forms.js:24 src/orders.js:12',
+  ])('does not interpret an ambiguous location as a reason %s', (location) => {
+    expect(readableReviewReason(location + ' Do not ship.', 'en-US')).toBeNull();
+  });
+
+  it.each([
+    '', '24', '核对前不得', 'Do not ship…', '…until verified.', 'Do not ship.\nCheck records.',
+    'See https://example.org/orders.', 'Check /tmp/orders.', 'Check orders.js:12 before dispatch.',
+    'Check request_id=synthetic.', 'Use actor-97.', 'Bearer synthetic.', 'password: synthetic.',
+    'ERROR invalid order.', 'at submit (form.js:24:5).', 'npm test.', 'Run git diff --check.',
+    'Do not ship. POST /api/orders failed.', 'Do not ship. token=synthetic.',
+    'npm install. Do not ship.', 'Run curl example.', 'git status. Allow dispatch.',
+    'Bearer synthetic. Allow dispatch.', '收货地址未核对。src/orders.js:18 允许发货。',
+    'request_id=synthetic。允许发货。', '见记录 01J00000000000000000000000。',
+  ])('withholds incomplete or diagnostic text after a location %s', (reason) => {
+    expect(readableReviewReason('src/forms.js:24 ' + reason, 'en-US')).toBeNull();
+  });
+
+  it.each([
+    'Authorization Basic c3ludGhldGlj.', 'Basic c3ludGhldGlj.', 'Password is SyntheticOnly. Never log it.',
+    'The access token is SyntheticOnly.', 'Use this API key SyntheticOnly.', 'Cookie sid SyntheticOnly.',
+    'Keep the passphrase SyntheticOnly private.', 'Set the password to SyntheticOnly.',
+    'Use the password SyntheticOnly.', 'The passcode 123456 remains active.', '已将密码修改为合成示例。',
+    'The temporary password remains SyntheticOnly.', '请填写密码合成示例。', '合成示例是登录密码。',
+    'The form accepts a short password. Use the password SyntheticOnly.',
+    '密码校验未通过。当前密码已经变更为合成示例。', '密码校验值为合成示例。',
+    '密码校验失败，输入值为合成示例。', '密码校验失败，实际输入的是‘合成示例’。',
+    '密码检查异常，输入的是普通文字。', '密码校验失败，请核查“示例”。', '密码检查失败，共有6项遗漏。',
+    '验证码已隐藏。密码校验失败。', '密码校验失败，空白输入的内容是合成示例。', '值已记录，密码验证失败。',
+    'Password validation failed. The supplied value was SyntheticOnly.',
+    'Password checks failed. The input was synthetic.', 'Password validation failed. Review ‘example’ before approving.',
+    'Password checks failed. Review item 123.', 'The login PIN is 123456.', 'The login OTP is 123456.',
+    '登录动态码为合成示例。', 'The access code is 123456.', 'Enter your one time code 987654.',
+    'The OTP remains active.', 'The PIN remains active.', '密码校验失败。The supplied value was synthetic.',
+    '密码校验失败，用户填写的是普通文字。', 'Password checks failed. 输入内容已上传。',
+    '密码校验失败，前几位是一二三。', '密码校验失败，共有３项。',
+    '密码是测试秘密。不要对外显示。', '请将密码设置为示例值。', '密码 SyntheticOnly。', '口令为示例值。',
+    '请保管访问令牌，令牌值为示例值。', '密钥为示例值。可以继续。', '使用认证头 Basic c3ludGhldGlj。',
+    'HTTP 401 Unauthorized.', 'Please run docker compose up.', 'Run kubectl get pods.',
+    'Check SHA 8fd2167.', '已核验版本 abc1234。', '口令为合成示例。', '密码等于测试内容。',
+  ])('rejects a credential, command or diagnostic anywhere in a located review %s', (reason) => {
+    for (const note of [reason, 'Check the order. ' + reason + ' Allow dispatch.']) {
+      expect(readableReviewReason('src/forms.js:24 ' + note, 'en-US')).toBeNull();
+    }
+  });
+
   it('keeps complete restrictions and withholds mixed diagnostics', () => {
     const note = 'Reject the order if the amount is wrong. Do not ship until both checks pass.';
     expect(readableReviewReason(note, 'en-US')).toBe(note);
