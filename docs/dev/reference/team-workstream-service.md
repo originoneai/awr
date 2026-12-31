@@ -1039,8 +1039,11 @@ epoch binding still apply. Reports may be recorded while the workstream is pause
 `observed_paths` includes every actual workspace effect, including baseline
 imports; contribution paths relative to an imported target cannot replace it.
 An optional closed `baseline_transition` records caller-asserted Git revisions,
-operation and contribution paths for provenance only. It never changes the
-scope check or releases resources. The full statement stays in the original
+operation and contribution paths for provenance only. Before successful workspace
+settlement, an empty contribution for a non-fast-forward merge of distinct
+imported and result commits requires matching `contribution_trees` IDs. A
+`baseline_contribution_unclear` refusal leaves the request ID unused. This
+attribution never changes the scope check or releases resources. The full statement stays in the original
 caller receipt; ordinary acknowledgements and verification expose only a compact
 `baseline_transition_provenance` descriptor. Legacy fields remain absent when no
 transition was supplied. See [actual effects and bounded baseline updates](team-execution-settlement.md#actual-effects-and-contribution-provenance)

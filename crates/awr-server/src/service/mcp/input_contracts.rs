@@ -506,7 +506,9 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         classified.insert("observed_paths".to_owned());
         sources.push(json!({
             "fields":["observed_paths","baseline_transition"],
-            "source":"Report every actual change during this run, including imported paths and deletions. Optional Git attribution grants no scope exception.",
+            "source":"Report every actual change during this run, including imported paths and deletions. Compare workspace_before_revision to workspace_after_revision and include uncommitted and transient effects. Optional Git attribution grants no scope exception.",
+            "contribution_paths":super::CONTRIBUTION_PATHS,
+            "contribution_trees":super::CONTRIBUTION_TREES,
             "freshness":super::DELIVERED_TARGET_GUIDANCE
         }));
     }
@@ -851,6 +853,38 @@ mod tests {
             source["source"] == "authorized_human_decision"
                 && source["choices"] == "/data/rework_escalation/choices"
         }));
+    }
+
+    #[test]
+    fn compact_report_distinguishes_retained_work_from_import_effects() {
+        let report = contract("awr_team_command", "execution.report");
+        let guide = report["value_sources"]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["fields"] == json!(["observed_paths", "baseline_transition"]))
+            .unwrap();
+        assert!(
+            guide["source"]
+                .as_str()
+                .unwrap()
+                .contains("workspace_before_revision")
+        );
+        let properties = &report["schema"]["properties"]["args"]["properties"]["baseline_transition"]
+            ["properties"];
+        let trees = &properties["contribution_trees"];
+        assert_eq!(trees["required"], json!(["imported", "result"]));
+        assert_eq!(trees["additionalProperties"], false);
+        assert!(trees.get("description").is_none());
+        let paths = guide["contribution_paths"].as_str().unwrap();
+        assert!(paths.contains("imported_revision to workspace_after_revision"));
+        assert!(paths.contains("retained local changes"));
+        assert!(
+            guide["contribution_trees"]
+                .as_str()
+                .unwrap()
+                .contains("^{tree}")
+        );
     }
 
     #[test]

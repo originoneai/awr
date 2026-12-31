@@ -379,13 +379,49 @@ An optional `execution.report` argument records this distinction:
 ```
 
 This fragment is not a complete command. Replace the illustrative revisions with
-the actual local observations. When present, the closed object requires all six
-fields. `operation` is `fast_forward_only` or `merge_no_ff`. Revisions use one
-resource and format (`git_sha1` or `git_sha256`), with lowercase hexadecimal
-values of the matching length. `contribution_paths` contains at most 128 unique,
-canonical relative paths and may be empty. A path has the existing 4 KiB UTF-8
-limit. These structural checks do not verify Git ancestry, parents, checkout
-state, target approval or filesystem completeness.
+the actual local observations. The six fields shown above are required when
+reporting a transition. `operation` is `fast_forward_only` or `merge_no_ff`.
+Revisions share one resource and format (`git_sha1` or `git_sha256`), with
+lowercase hexadecimal values of the corresponding length. `contribution_paths`
+contains at most 128 unique canonical relative paths, each at most 4 KiB UTF-8.
+
+Measure the contribution even when the import added no new local code. For
+example, if the developer kept an earlier page change while importing an
+interface, the page remains a contribution. From the repository root, use the
+recorded commit IDs in the following commands. Read the NUL-separated output
+as complete paths, including both sides of a rename.
+
+```sh
+git diff --no-renames --name-only -z "$B" "$A" --
+git diff --no-renames --name-only -z "$I" "$A" --
+```
+
+The first comparison contributes to `observed_paths`. The second supplies
+`contribution_paths`. Preserve additional workspace effects in the first list.
+If either measurement fails, recover the missing Git objects or access first.
+An unsuccessful measurement cannot establish an empty diff.
+
+A fast-forward to the imported commit has an empty contribution. For a
+successful workspace settlement with `merge_no_ff`, distinct imported and
+result commits can also have identical content. If their contribution diff
+is empty, include `contribution_trees` in the transition. Set `imported` to
+the result of `git rev-parse "$I^{tree}"` and `result` to the result of
+`git rev-parse "$A^{tree}"`. Supply full, nonzero, lowercase tree IDs in the
+repository's object format. If supplied, the two IDs must match exactly when
+the contribution list is empty. The same imported and result commit cannot
+have a nonempty contribution.
+
+On `baseline_contribution_unclear`, the report was refused before settlement
+and the request ID remains unused. Recheck the local comparison, refresh
+the execution and claim if needed, and correct the report without repeating
+the merge. If a previous response was lost, inspect that request first.
+The service checks the consistency of these caller statements. Git ancestry,
+files, target approval and independent review still require separate evidence.
+
+Upgrade receipt readers before sending the optional tree pair. Earlier
+servers reject unknown fields in a transition and cannot verify receipts
+that contain the pair. Use a matching pre-upgrade snapshot for rollback.
+Existing reports that omit the pair keep their original representation.
 
 The full object is stored in the immutable original caller receipt, covered by
 its digest and visible through existing authorized receipt reads. Report

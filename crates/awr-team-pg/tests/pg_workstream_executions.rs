@@ -76,9 +76,20 @@ mod workspace_settlement_tests {
     }
 
     fn changed_paths(root: &Path, before: &str, after: &str) -> Vec<String> {
-        let output = git(root, &["diff", "--name-only", before, after]);
+        let output = git(
+            root,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                before,
+                after,
+                "--",
+            ],
+        );
         output
-            .lines()
+            .split('\0')
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect()
@@ -128,7 +139,7 @@ mod workspace_settlement_tests {
         }
     }
 
-    fn no_ff_transition() -> GitTransition {
+    fn no_ff_transition(local_change: bool) -> GitTransition {
         let fixture = init_git_fixture();
         let merge_base = commit(&fixture.0, Some("README.md"), "baseline\n", "baseline");
         git(&fixture.0, &["switch", "-q", "-c", "imported"]);
@@ -144,9 +155,9 @@ mod workspace_settlement_tests {
         );
         let before = commit(
             &fixture.0,
-            Some("src/api/frontend/preexisting.rs"),
+            local_change.then_some("src/api/frontend/preexisting-名.rs"),
             "pub const PREEXISTING: bool = true;\n",
-            "pre-existing workspace contribution",
+            "workspace checkpoint before import",
         );
         git(
             &fixture.0,
@@ -1029,14 +1040,14 @@ mod workspace_settlement_tests {
 
     #[tokio::test]
     async fn real_git_no_ff_uses_pre_merge_workspace_as_b_and_imported_revision_as_i() {
-        let transition = no_ff_transition();
+        let transition = no_ff_transition(true);
         assert_eq!(
             transition.actual_paths,
             vec!["src/api/baseline/imported.rs"]
         );
         assert_eq!(
             transition.contribution_paths,
-            vec!["src/api/frontend/preexisting.rs"]
+            vec!["src/api/frontend/preexisting-名.rs"]
         );
         let (_g, admin, _, store) = setup().await;
         enable_writes(&admin).await;
@@ -1064,6 +1075,122 @@ mod workspace_settlement_tests {
             result["baseline_transition_provenance"],
             json!({"origin":"caller_asserted","purpose":"provenance_only"})
         );
+    }
+
+    #[tokio::test]
+    async fn real_git_no_ff_rejects_unexplained_contributions_before_settlement() {
+        for local_change in [true, false] {
+            let transition = no_ff_transition(local_change);
+            let mut statement = transition.statement.clone();
+            let tree = |field: &str| {
+                let oid = statement[field]["value"].as_str().unwrap();
+                git(
+                    &transition._fixture.0,
+                    &["rev-parse", &format!("{oid}^{{tree}}")],
+                )
+            };
+            let imported = tree("imported_revision");
+            let result = tree("workspace_after_revision");
+            assert_ne!(
+                statement["imported_revision"],
+                statement["workspace_after_revision"]
+            );
+            assert_eq!(imported != result, local_change);
+            assert_eq!(transition.contribution_paths.is_empty(), !local_change);
+            assert_eq!(transition.actual_paths, ["src/api/baseline/imported.rs"]);
+
+            let (_g, admin, _, store) = setup().await;
+            enable_writes(&admin).await;
+            let (claim, execution) = running_with_scope(&admin, &store, "src/api").await;
+            let mut cmd = transition_declaration(
+                &store,
+                &claim,
+                &execution,
+                "merge-contribution",
+                &transition.actual_paths,
+                &statement,
+            )
+            .await;
+            let before = snapshot(&admin).await;
+            assert_eq!(before["execution"][0]["state"], "running");
+            assert_eq!(before["execution"][0]["workspace_effects_settled"], false);
+            assert_eq!(before["execution"][0]["terminal_reported"], false);
+            assert_eq!(before["resources"][0]["state"], "reserved");
+            assert!(before["receipts"].is_null());
+
+            let commands = store.commands();
+            let mut omitted = cmd.clone();
+            omitted.args["baseline_transition"]["contribution_paths"] = json!([]);
+            statement["contribution_trees"] = json!({"imported":imported,"result":result});
+            cmd.args["baseline_transition"] = statement.clone();
+            let mut inconsistent = cmd.clone();
+            inconsistent.args["baseline_transition"]["contribution_paths"] = if local_change {
+                json!([])
+            } else {
+                json!(["src/api/frontend/preexisting-名.rs"])
+            };
+            // Neither refusal may consume the request, settle effects or release resources.
+            for (case, invalid) in [
+                ("missing trees", omitted),
+                ("contradictory diff", inconsistent),
+            ] {
+                let error = commands
+                    .execute(TENANT, PROJECT, A, invalid)
+                    .await
+                    .expect_err(case);
+                let diagnostic = error
+                    .baseline_contribution_diagnostic()
+                    .unwrap_or_else(|| panic!("{case}: {error:?}"));
+                assert_eq!(diagnostic["code"], "InvalidInput", "{case}");
+                assert_eq!(
+                    diagnostic["reason"], "baseline_contribution_unclear",
+                    "{case}"
+                );
+                assert_eq!(diagnostic["request_reserved"], false, "{case}");
+                let public = diagnostic.to_string();
+                for private in [
+                    BASELINE_RESOURCE,
+                    imported.as_str(),
+                    result.as_str(),
+                    "src/api/",
+                ] {
+                    assert!(
+                        !public.contains(private),
+                        "{case}: diagnostic exposed caller data"
+                    );
+                }
+                assert_eq!(snapshot(&admin).await, before, "{case}");
+            }
+
+            // Both callers retry the same request with the actual Git diff.
+            let (first, second) = tokio::join!(
+                commands.execute(TENANT, PROJECT, A, cmd.clone()),
+                commands.execute(TENANT, PROJECT, A, cmd.clone())
+            );
+            let (first, second) = (first.unwrap(), second.unwrap());
+            assert_ne!(first["replayed"], second["replayed"]);
+            assert_eq!(first["receipt"], second["receipt"]);
+            let result = &first["receipt"]["data"];
+            assert_eq!(result["state"], "succeeded");
+            assert_eq!(result["effects_settled"], true);
+            assert_eq!(result["resources_released"], 1);
+            assert!(result.get("baseline_transition").is_none());
+            let after = snapshot(&admin).await;
+            assert_eq!(after["execution"][0]["workspace_effects_settled"], true);
+            assert_eq!(after["resources"][0]["state"], "released");
+            assert_eq!(after["receipts"].as_array().unwrap().len(), 1);
+            let payload = &after["receipts"][0]["payload_json"];
+            assert_eq!(payload["baseline_transition"], statement);
+            assert_eq!(payload["observed_paths"], json!(transition.actual_paths));
+            assert_eq!(
+                after["receipts"][0]["digest"],
+                awr_team::request_hash(payload).unwrap()
+            );
+            let replay = commands.execute(TENANT, PROJECT, A, cmd).await.unwrap();
+            assert_eq!(replay["replayed"], true);
+            assert_eq!(replay["receipt"], first["receipt"]);
+            assert_eq!(snapshot(&admin).await, after);
+        }
     }
 
     #[tokio::test]
