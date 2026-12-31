@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Release-channel and artifact-integrity checks without registry writes."""
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import ast
 import hashlib
 import io
 import json
 from pathlib import Path
 import shutil
+import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -16,6 +18,7 @@ from unittest.mock import patch
 
 import assemble_release
 import build_packages
+import host_upgrade_drill as drill
 from build_packages import ROOT, copy_contract_docs, python_version
 from mcp_catalog import DOMAIN_TOOLS, validate_stdio_tools
 import publish_npm
@@ -291,6 +294,81 @@ class ReleaseChecks(unittest.TestCase):
                 (base / "installation-checks.json").write_text(json.dumps(receipt))
             with patch.object(sys, "argv", ["assemble_release.py", str(root / "inputs"), "--output", str(root / "release"), "--expected-sha", source]), redirect_stdout(io.StringIO()):
                 assemble_release.main()
+
+
+class HostUpgradeSnapshots(unittest.TestCase):
+    def fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        root = base / "project"
+        (root / ".awr").mkdir(parents=True)
+        (root / ".awr/project.toml").write_text("name = 'demo'\n")
+        (root / "work.yaml").write_text("goals: []\n")
+        (root / "GOAL.md").write_text("# Demo\n")
+        program = base / "program"
+        program.write_bytes(b"inert payload")
+        return root, program, base / "snapshot"
+
+    def test_wal_snapshot_is_standalone_after_process_exit(self):
+        root, program, out = self.fixture()
+        artifact = root / ".awr/artifacts/state.db-wal"
+        artifact.parent.mkdir()
+        artifact.write_bytes(b"unrelated artifact")
+        source = root / ".awr/state.db"
+        wal = root / ".awr/state.db-wal"
+        with closing(sqlite3.connect(source, isolation_level=None)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE notes(body TEXT)")
+            self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+            main_bytes = source.read_bytes()
+            db.execute("INSERT INTO notes VALUES ('committed')")
+            wal_bytes = wal.read_bytes()
+            self.assertTrue(wal_bytes)
+            self.assertEqual(source.read_bytes(), main_bytes)
+
+            # Only the snapshot process exits. The source writer remains idle and open.
+            subprocess.run([sys.executable, "-B", "-c",
+                            "from pathlib import Path\nimport sys\nfrom host_upgrade_drill import snapshot\n"
+                            "snapshot(*map(Path, sys.argv[1:]))", root, program, out],
+                           cwd=Path(drill.__file__).parent, check=True, timeout=30)
+            self.assertEqual(source.read_bytes(), main_bytes)
+            self.assertEqual(wal.read_bytes(), wal_bytes)
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+
+        drill.verify_snapshot(out)
+        runtime = out / "runtime"
+        self.assertEqual((runtime / "artifacts/state.db-wal").read_bytes(), artifact.read_bytes())
+        self.assertEqual(list(runtime.glob("state.db-*")), [])
+        with closing(sqlite3.connect((runtime / "state.db").as_uri() + "?mode=ro", uri=True)) as saved:
+            self.assertEqual(saved.execute("SELECT body FROM notes").fetchall(), [("committed",)])
+        drill.verify_snapshot(out)
+
+    def test_invalid_snapshot_rejected_before_runtime_move(self):
+        for name in ("state.db", "project.toml", "extra", "state.db-wal", "state.db-shm", "state.db-journal"):
+            with self.subTest(name=name):
+                root, program, out = self.fixture()
+                with closing(sqlite3.connect(root / ".awr/state.db")) as db:
+                    db.execute("CREATE TABLE notes(body TEXT)")
+                manifest = drill.snapshot(root, program, out)
+                path = out / "runtime" / name
+                key = str(path.relative_to(out))
+                if name in ("state.db", "project.toml"):
+                    path.unlink()
+                    del manifest["files"][key]
+                else:
+                    path.touch()
+                    if name != "extra":
+                        # Even a matching digest cannot make an engine sidecar a backup file.
+                        manifest["files"][key] = drill.digest(path)
+                (out / "snapshot.json").write_text(json.dumps(manifest))
+                retained = out.parent / "retained"
+                sources = {p: drill.digest(root / p) for p in ("work.yaml", "GOAL.md")}
+                with self.assertRaises(AssertionError):
+                    drill.restore_fixture(root, out, retained, sources)
+                self.assertFalse(retained.exists())
+                self.assertTrue((root / ".awr/state.db").is_file())
 
 
 if __name__ == "__main__":
