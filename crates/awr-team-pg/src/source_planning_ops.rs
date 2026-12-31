@@ -9,7 +9,7 @@ use super::writeback::WritebackActivateRequest;
 use super::{PgError, PgResult, SoleSourceBinding, SoleSourceKind, SourceStore};
 use crate::tx::bind_workstream_scope;
 use crate::workstream_auth::authenticate;
-use awr_team::DraftChange;
+use awr_team::{DraftChange, ExecutionSettlementPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -636,10 +636,19 @@ impl SourceStore {
                         let create = req.create_input(domain_id);
                         // A create naming an existing candidate id is refused here, before
                         // this request is reserved, unless it is that candidate's creation.
-                        super::planning::existing_candidate_for_create(
+                        let existing = super::planning::existing_candidate_for_create(
                             &tx, tenant_id, project_id, &auth, &create, domain_id,
                         )
                         .await?;
+                        // Older candidates may already carry a task policy here. Preserve
+                        // exact recovery, but reject new mix-ups before reserving the ID.
+                        if existing.is_none()
+                            && let Some(policy) = &req.self_approve_policy
+                            && policy.delivery_completion_policy
+                                == ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY
+                        {
+                            return Err(PgError::planning_task_policy_misplaced());
+                        }
                         super::planning::prepare_candidate_create(
                             &tx, tenant_id, project_id, &auth, &create, domain_id,
                         )

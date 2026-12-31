@@ -335,6 +335,13 @@ integration plan while two Agents implement and review its tasks.
 Check the effective policy in the preview. The preset grants no permissions.
 The server checks the member's current permissions when they approve.
 
+When creating a new draft over HTTP or MCP, putting the simulated member
+review value in `self_approve_policy.delivery_completion_policy` returns
+`InvalidInput` with `request_reserved: false`. Set just that field to
+`independent_review` and retry the unused request. Keep the approval flag,
+task policies and dependencies unchanged. For a previously reserved request
+or an existing draft, recover the original request unchanged.
+
 ### Ordinary planning self-approval
 
 The optional nullable `self_approve_policy` object has exactly two required fields:
