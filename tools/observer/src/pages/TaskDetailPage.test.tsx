@@ -1791,17 +1791,94 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       .toContain(i18n.t(earlier ? 'plan.detail.reportedWaits' : 'plan.detail.waitsTitle'));
   });
 
-  function previousDependency(change: Record<string, unknown> = {}) {
+  const currentOpenRound = {
+    id: 'open-round', taskId: 'T-200', roundIndex: 2, current: true, state: 'open', openedAtUnixMs: NOW - 930_000,
+  };
+  function pendingReviewAfterReport(change: Record<string, unknown> = {}, reviewDigest?: string) {
+    const digest = 'd'.repeat(64);
+    const phase = 'ready_for_review';
+    const stamp = { checkpoint_id: 'submission', reported_at_unix_ms: NOW - 900_001, contract_matches_current: true };
+    const executionHealth = { state: 'waiting', reason: 'review_pending', needs_attention: false, wait_review_due: false,
+      wait_since_unix_ms: currentOpenRound.openedAtUnixMs, report_stale: true, lease_live: true };
+    const model = restrictedActivity(true, {
+      executionHealth,
+      acceptanceEvidence: { status: 'not_provided', basis: 'contract_examples_absent', candidate_digest: digest,
+        candidate_current: true, review_current_candidate: true, review_state: 'open', items: null },
+      observationOverrides: {
+        runtime: elapsedRuntime, waiting_user: false, dependencies_ready_advisory: true,
+        claim: { ...releasedClaim, state: 'active', lease_live: true },
+        execution: { ...elapsedExecution, lease_live: true },
+        collaboration: { facts_truncated: false, claim_present: true, recovery: { ...elapsedRecovery, expired_claim: false },
+          candidate: { current: true, digest }, publication: { phase: 'confirmed' },
+          review: { id: currentOpenRound.id, state: 'open', current_candidate: true, candidate_digest: reviewDigest ?? digest } },
+        reporting: { stale_after_ms: 900_000 },
+        progress: { ...stamp, phase, origin: { session_id: 's1' }, reported_contract_hash: 'c1', blockers: [],
+          stale: true, summary: '退款金额已核对', next_action: oldRequest },
+        structured_waits: { ...stamp, status: 'provided', items: [{
+          waiting_on: { kind: 'person', name: 'Finance lead' }, what: oldRequest,
+          since_unix_ms: currentOpenRound.openedAtUnixMs, release_condition: 'Refund total reviewed',
+        }] },
+        ...change,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { phase, executionHealth,
+      report: { completed: false, stale: true, reportedAtUnixMs: stamp.reported_at_unix_ms } });
+    Object.assign(model.input.reviewRounds, { items: [currentOpenRound] });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('keeps an open review visible after the submission report ages in %s', async language => {
+    await i18n.changeLanguage(language);
+    pendingReviewAfterReport();
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    const update = container.querySelector('.work-detail-update');
+    expect(update?.textContent).toContain(i18n.t('plan.detail.focus.earlier'));
+    expect(update?.textContent).toContain('退款金额已核对');
+    expect(container.textContent).not.toContain(oldRequest);
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('display.taskStatus.review.label'));
+    expect(focus.querySelector('.task-focus-instruction')).toBeNull();
+    expect(screen.queryByTestId('work-structured-waits')).toBeNull();
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(oldRequest);
+  });
+
+  it.each([
+    { rounds: [] },
+    { rounds: [{ ...currentOpenRound, id: 'another-round' }] },
+    { rounds: [currentOpenRound, { ...currentOpenRound, id: 'duplicate' }] },
+    { rounds: [{ ...currentOpenRound, current: false }] },
+    { rounds: [{ ...currentOpenRound, openedAtUnixMs: NOW - 10 }] },
+    { dependencies_ready_advisory: false },
+    { reviewDigest: 'e'.repeat(64) },
+    { runtime: { ...elapsedRuntime, recovery_blocked: true } },
+    { waiting_user: true },
+  ])('does not promote an unconfirmed or blocked review %o', async ({ rounds, reviewDigest, ...change }) => {
+    const model = pendingReviewAfterReport(change, reviewDigest);
+    if (rounds) Object.assign(model.input.reviewRounds, { items: rounds });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).not.toBe(i18n.t('display.taskStatus.review.label'));
+  });
+
+  it('keeps a later independent wait ahead of the open review', async () => {
+    pendingReviewAfterReport({ structured_waits: nextWait });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(nextWait.items[0].what);
+    expect(screen.queryByTestId('task-focus')).toBeNull();
+  });
+
+  function previousDependency(change: Record<string, unknown> = {}, live = false) {
     const stamp = { checkpoint_id: 'stock-check', reported_at_unix_ms: NOW - 100, contract_matches_current: true };
     const phase = 'waiting_dependency';
     const executionHealth = { state: 'waiting', reason: 'structured_wait', needs_attention: false,
-      wait_review_due: false, wait_since_unix_ms: NOW - 300, report_stale: true, lease_live: false };
+      wait_review_due: false, wait_since_unix_ms: NOW - 300, report_stale: true, lease_live: live };
     const model = restrictedActivity(true, {
       executionHealth,
       observationOverrides: {
-        runtime: elapsedRuntime, execution: elapsedExecution, waiting_user: false,
-        claim: { ...releasedClaim, state: 'active' },
-        collaboration: { claim_present: true, facts_truncated: false, recovery: elapsedRecovery },
+        runtime: elapsedRuntime, execution: { ...elapsedExecution, lease_live: live }, waiting_user: false,
+        claim: { ...releasedClaim, state: 'active', lease_live: live },
+        collaboration: { claim_present: true, facts_truncated: false, recovery: { ...elapsedRecovery, expired_claim: !live } },
         progress: { ...stamp, phase, origin: { session_id: 's1' }, reported_contract_hash: 'c1',
           stale: true, summary: '已整理订单', next_action: '请等仓库发货' },
         structured_waits: { ...nextWait, ...stamp },
@@ -1814,9 +1891,11 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     return model;
   }
 
-  it.each(['zh-CN', 'en-US'])('explains how to resume after an earlier wait without claiming it is current in %s', async language => {
+  it.each([
+    ['zh-CN', false], ['en-US', false], ['zh-CN', true], ['en-US', true],
+  ] as const)('explains how to resume after an earlier wait without claiming it is current in %s (live=%s)', async (language, live) => {
     await i18n.changeLanguage(language);
-    const model = previousDependency();
+    const model = previousDependency({}, live);
     if (language === 'zh-CN') {
       Object.assign(model.input.activity, { coverage: 'complete', items: [], reason: undefined });
       model.freshness.authoritative.status = 'measured';
@@ -1842,9 +1921,37 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.checkDependency'));
   });
 
-  it.each([{ structured_waits: nextWait }, { progress: null }])(
-    'keeps a separately confirmed wait ahead of a previous dependency %o', async change => {
-      previousDependency(change);
+  it.each([
+    { runtime: { ...elapsedRuntime, last_fence: '3' } },
+    { execution: { ...elapsedExecution, lease_live: true, claim_id: 'another-claim' } },
+    { execution: { ...elapsedExecution, lease_live: true, session_id: 'another-session' } },
+    { execution: { ...elapsedExecution, lease_live: true, effects_settled: false } },
+    { session: { state: 'active', id: 'new-session' } },
+    { waiting_user: true },
+  ])('withholds the previous dependency on a live lease with conflicting facts %o', async change => {
+    previousDependency(change, true);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.checkDependency'));
+  });
+
+  it.each(['dependency', 'decision'])('keeps a current %s ahead of the old wait when activity is restricted', async kind => {
+    const model = previousDependency({}, true);
+    if (kind === 'dependency') {
+      Object.assign(model.input.dependencies, {
+        items: [{ id: 'stock', consumerTaskId: 'T-200', providerTaskId: 'shipping', satisfied: false }],
+      });
+    } else {
+      Object.assign(model.input.decisions, { items: [{ id: 'date', taskId: 'T-200', state: 'open', current: true }] });
+    }
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.checkDependency'));
+  });
+
+  it.each([{ structured_waits: nextWait }, { progress: null }, { structured_waits: nextWait, live: true }])(
+    'keeps a separately confirmed wait ahead of a previous dependency %o', async ({ live, ...change }) => {
+      previousDependency(change, live);
       const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
       expect((await screen.findByTestId('work-structured-waits')).textContent).toContain('Confirm the settlement date');
       expect(container.textContent).not.toContain(i18n.t('plan.detail.focus.checkDependency'));
