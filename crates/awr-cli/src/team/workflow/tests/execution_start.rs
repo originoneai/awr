@@ -119,6 +119,57 @@ fn starts_with_current_versions_after_preparation_and_after_settled_work() {
 }
 
 #[test]
+fn execution_handoff_requires_the_same_eligible_executor_at_both_steps() {
+    for changed in [false, true] {
+        let mut replies = reads(false);
+        replies.push(receipt(false));
+        replies.extend(reads(true));
+        for i in [0, 1, 5, 6] {
+            replies[i]["data"]["responsibility"] = execution_handoff();
+        }
+        if changed {
+            replies[5]["data"]["responsibility"]["current_executor_matches_client"] = json!(false);
+            replies.truncate(6);
+        } else {
+            replies.push(receipt(true));
+        }
+        let (root, handle) = serve(replies);
+        let result = run_execution_start(&root, &args(), true);
+        if changed {
+            assert!(matches!(
+                result,
+                Err(CliFailure::Local(Error::SourceConflict(_)))
+            ));
+        } else {
+            result.unwrap();
+        }
+        let sent = handle.join().unwrap();
+        assert_valid_envelope(&sent[4], "execution.prepare", "task");
+        if changed {
+            assert!(sent.iter().all(|q| q["op"] != "execution.start"));
+        } else {
+            assert_valid_envelope(&sent[9], "execution.start", "task");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn execution_start_rejects_inconsistent_handoff_identity_before_preparation() {
+    for responsibility in invalid_execution_handoffs() {
+        let mut snapshot = reads(false).remove(0);
+        snapshot["data"]["responsibility"] = responsibility;
+        let (root, handle) = serve(vec![snapshot]);
+        assert!(matches!(
+            run_execution_start(&root, &args(), true),
+            Err(CliFailure::Local(Error::SourceConflict(_)))
+        ));
+        assert_eq!(handle.join().unwrap()[0]["op"], "work.snapshot");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn refuses_running_blocked_unowned_and_unverifiable_prepared_records() {
     for state in ["running", "blocked", "other", "prepared", "lease"] {
         let mut replies = reads(state == "prepared");

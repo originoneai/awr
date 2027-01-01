@@ -607,8 +607,11 @@ export interface WorkNextItem {
   title: string;
   responsibility: {
     relation: 'owned_by_me' | 'pool' | 'assigned_to_me' | 'owned_by_other' | 'assigned_to_other'
+      | 'executing_for_other' | 'executed_by_other'
       | 'responsibility_pending' | 'handoff_required';
     member_person_id?: string | null;
+    pending?: unknown;
+    current_executor?: { person_id?: string | null } | null;
     current_executor_matches_client?: boolean;
     coordination_allowed_advisory?: boolean;
     owner: string | null;

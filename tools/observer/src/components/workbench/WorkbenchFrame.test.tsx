@@ -220,6 +220,67 @@ describe('My work uses the current business object as its unit', () => {
     expect(buildToday([project({}, [hint])]).partial).toBe(true);
   });
 
+  it.each([
+    ['recovery_required', 'recovery_required', 'recovery'],
+    ['waiting_dependency', 'waiting_dependency', 'blocked'],
+    ['waiting_external', 'waiting_external', 'external'],
+    ['waiting_context', 'prepare', 'context'],
+    ['waiting_admission', 'prepare', 'admission'],
+  ] as const)('shows %s only to the confirmed executor as a wait', (action, navigation, next) => {
+    const input = { tasks: complete([startedTask('guide', { ownerPersonId: 'person-c', workstreamId: 'retail' })]) };
+    const base = suggestion('guide', 'executing_for_other', action);
+    const role = { ...base.responsibility, owner: 'person-c', current_executor: { person_id: 'person-a' }, pending: null };
+    const hint = { ...base, responsibility: role, dependency_blocked: action === 'waiting_dependency', navigation };
+    const { sections } = buildToday([project(input, [hint])]);
+    expect(sections.continue).toEqual([]);
+    expect(sections.waiting).toMatchObject([{ taskId: 'guide', next, owner: 'Owner Three' }]);
+    for (const changed of [
+      { ...hint, workstream_id: 'other' }, { ...hint, navigation: 'held' as const },
+      ...[
+        { owner: 'person-b' }, { member_person_id: 'person-b' }, { current_executor: null },
+        { current_executor: { person_id: 'person-b' } }, { current_executor_matches_client: false },
+        { coordination_allowed_advisory: false }, { pending: { person_id: 'person-b' } }, { pending: undefined },
+      ].map((change) => ({ ...hint, responsibility: { ...role, ...change } })),
+    ]) {
+      const rejected = buildToday([project(input, [changed])]);
+      expect(rejected.sections.waiting).toEqual([]);
+      expect(rejected.sections.continue).toEqual([]);
+    }
+  });
+
+  it('keeps the owner out of another executor’s work while preserving decisions and confirmed recovery', () => {
+    const task = startedTask('guide', { workstreamId: 'retail', contractHash: 'current',
+      report: { completed: false, nextAction: 'Prepare the catalog', reportedAtUnixMs: WORKBENCH_NOW - 60_000 },
+      executionHealth: { state: 'recovery', needs_attention: true, wait_review_due: false, wait_since_unix_ms: null } });
+    const input = { tasks: complete([task]) };
+    const hint = suggestion('guide', 'executed_by_other', 'observe');
+    hint.navigation = 'held';
+    hint.responsibility = { ...hint.responsibility, owner: 'person-a', current_executor: { person_id: 'person-c' },
+      current_executor_matches_client: false, pending: null };
+    for (const action of ['observe', 'resume', 'recovery_required', 'handoff_required'] as const) {
+      const result = buildToday([project(input, [{ ...hint, suggested_action: action }])]);
+      expect(result.sections.continue).toEqual([]);
+      expect(result.sections.waiting).toEqual([]);
+    }
+    const stale = project({ tasks: complete([{ ...task, executionHealth: undefined }]) }, [hint]);
+    stale.read.freshness.authoritative.status = 'stale';
+    expect(buildToday([stale]).sections.continue).toEqual([]);
+    const history = buildToday([{ ...stale, suggestions: undefined }]);
+    expect(history.sections.continue).toMatchObject([{ next: 'active' }]);
+    expect(history.topPriority).toBeNull();
+    const reminders = project(input, [hint]);
+    reminders.suggestions!.events = ['wait_review_due', 'review_returned'].map((event_kind) => ({
+      event_kind, item_key: event_kind, title: 'Check catalog', title_truncated: false,
+      work_id: 'guide', workstream_id: 'retail', contract_hash: 'current', next_query: hint.next_query,
+    }));
+    expect(buildToday([reminders]).sections.waiting).toEqual([]);
+    const decisionView = buildToday([project({ ...input, decisions: complete([decision('guide')]) }, [hint])]);
+    expect(decisionView.sections.decide).toMatchObject([{ taskId: 'guide', next: null }]);
+    expect(decisionView.sections.decide[0].attention).toBeFalsy();
+    const blocked = buildToday([project(input, [{ ...hint, navigation: 'recovery_required', suggested_action: 'recovery_required' }])]);
+    expect(blocked.sections.waiting).toMatchObject([{ taskId: 'guide', next: 'recovery', nextAction: null }]);
+  });
+
   it('shows the missing deliverable and provider even before an assigned task starts', () => {
     const need = dependency('guide', 'policy', { what: 'Signed copy' });
     renderFrame({

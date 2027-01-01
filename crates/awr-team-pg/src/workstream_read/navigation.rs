@@ -1,5 +1,6 @@
 use super::*;
 use crate::delegation_auth::{navigation_action_for_member, project_action_advisory};
+use crate::workstream_command::task_intake::continuation;
 use awr_team::Action;
 
 pub(super) fn identity(auth: &ReaderAuthority) -> Value {
@@ -287,14 +288,14 @@ pub(super) async fn next(
                         navigation_action_for_member(auth, action, stream_id, &work, member)
                     })
                 });
-        let resumable = if unsettled == 1
+        let transferred = responsibility["relation"] == "executed_by_other";
+        let live = if unsettled == 1
             && !pending.get::<_, bool>(0)
             && !unknown_resources
             && !recovery_blocked
             && !binding_changed
-            && !held
             && !blocked_deps
-            && can_continue
+            && ((can_continue && !held) || (transferred && held))
         {
             // Reuse the current observation's binding and lease checks. A
             // live run owned by this client is not an unresolved recovery.
@@ -310,17 +311,25 @@ pub(super) async fn next(
             )
             .await?;
             let execution = &current["execution"];
-            execution["state"] == "running"
-                && execution["owned_by_client"] == true
-                && execution["lease_live"] == true
+            let current = execution["lease_live"] == true
                 && execution["epoch_matches_current"] == true
                 && execution["contract_matches_current"] == true
-                && execution["cancel_requested"] == false
+                && execution["cancel_requested"] == false;
+            match execution["state"].as_str() {
+                Some("running" | "prepared") if current && transferred => Some("held"),
+                Some("running") if current && execution["owned_by_client"] == true => {
+                    Some("resume")
+                }
+                Some("prepared") if current && execution["owned_by_client"] == true => {
+                    Some("prepare")
+                }
+                _ => None,
+            }
         } else {
-            false
+            None
         };
-        let status = if resumable {
-            "resume"
+        let status = if let Some(navigation) = live {
+            navigation
         } else if recovery_blocked || unsettled > 0 || unknown_resources {
             "recovery_required"
         } else if matches!(
@@ -330,7 +339,7 @@ pub(super) async fn next(
             "handoff_required"
         } else if matches!(
             responsibility["relation"].as_str(),
-            Some("owned_by_other" | "assigned_to_other")
+            Some("owned_by_other" | "assigned_to_other" | "executed_by_other")
         ) {
             "held"
         } else if expired && responsibility["current_executor_matches_client"] != true {
@@ -472,9 +481,11 @@ fn suggested_action(
         "handoff_required" => "handoff_required",
         "waiting_external" => "waiting_external",
         "waiting_dependency" => "waiting_dependency",
-        "resume" if can_continue && matches!(relation, Some("owned_by_me" | "pool")) => "resume",
+        "resume" if can_continue && (continuation(responsibility) || relation == Some("pool")) => {
+            "resume"
+        }
         "prepare" if can_continue => match relation {
-            Some("owned_by_me") => "resume",
+            _ if continuation(responsibility) => "resume",
             Some("assigned_to_me")
                 if !active_claim
                     && responsibility["pending"]["person_id"]
