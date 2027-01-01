@@ -2264,6 +2264,32 @@ fn tool_list_result(tools: Vec<Tool>) -> ListToolsResult {
     result
 }
 
+// Some clients show only the beginning of a tool's text. Keep the authenticated
+// member ahead of the much larger catalog, without changing the JSON values.
+fn capabilities_result(value: Value) -> CallToolResult {
+    #[derive(serde::Serialize)]
+    struct CapabilitiesText<'a> {
+        identity: &'a Value,
+        #[serde(flatten)]
+        catalog: BTreeMap<&'a str, &'a Value>,
+    }
+
+    let (Some(fields), Some(identity)) = (value.as_object(), value.get("identity")) else {
+        return CallToolResult::structured(value);
+    };
+    let catalog = fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "identity")
+        .map(|(key, field)| (key.as_str(), field))
+        .collect();
+    let Ok(text) = serde_json::to_string(&CapabilitiesText { identity, catalog }) else {
+        return CallToolResult::structured(value);
+    };
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(value);
+    result
+}
+
 impl ServerHandler for Endpoint {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
@@ -2670,7 +2696,11 @@ impl ServerHandler for Endpoint {
                     }
                     _ => {}
                 }
-                let result = CallToolResult::structured(value);
+                let result = if request.name == "awr_team_query" && action == "capabilities" {
+                    capabilities_result(value)
+                } else {
+                    CallToolResult::structured(value)
+                };
                 // Bound the actual text + structured-content envelope, not just
                 // the raw chunk. No oversized prefix is ever emitted.
                 if segmented

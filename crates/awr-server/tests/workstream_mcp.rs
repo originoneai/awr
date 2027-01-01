@@ -149,6 +149,42 @@ async fn a_compact_catalog_client_lists_a_slim_command_tool_and_reads_every_cont
             .unwrap()
             .contains("protocol_version=1")
     );
+    let request = json!({"protocol_version":1,"op":"capabilities"});
+    let capabilities: Value = http()
+        .post(format!("{}/one/query", server.url))
+        .bearer_auth(A)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(capabilities["identity"].is_object());
+    for client in [&full, &compact] {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("awr_team_query")
+                    .with_arguments(request.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(result.content.len(), 1);
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(
+            text.starts_with(r#"{"identity":"#),
+            "viewer identity must come first"
+        );
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), capabilities);
+        assert_eq!(result.structured_content.as_ref(), Some(&capabilities));
+        // Parsing alone can hide duplicate keys. Reordering the same compact
+        // object must preserve its byte count, including all escaped values.
+        assert_eq!(text.len(), serde_json::to_vec(&capabilities).unwrap().len());
+    }
+
     // The exact operation input is read from the full catalog whichever view the client lists.
     for op in [
         "session.checkpoint",
