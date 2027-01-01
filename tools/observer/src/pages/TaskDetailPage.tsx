@@ -19,7 +19,7 @@ import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatu
 import {
   awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, reportPrecedesEvent, staleReportedWait, waitingAfterRelease,
 } from '../core/overview/execution';
-import { isReviewPhase, latestCurrentReview } from '../core/overview/review';
+import { isReviewPhase, latestCurrentReview, latestReviewRound } from '../core/overview/review';
 import { isAuthError } from '../lib/api';
 import { isUsableInboxModel } from '../lib/inbox-model';
 import { asObject, at } from '../lib/json';
@@ -94,12 +94,13 @@ function needsRecovery(obs: Observation | undefined) {
 
 // The selected session can be a reviewer's and have no claim. Match the
 // work-wide execution to the latest acquisition, never just the last success.
-function settledAfterExpiry(obs: Observation): boolean {
+function settledAttempt(obs: Observation, lease: 'live' | 'expired'): boolean {
+  const live = lease === 'live';
   const recovery = asObject(at(obs.collaboration, ['recovery']));
   const run = asObject(obs.execution);
   const fence = at(obs.runtime, ['last_fence']);
   const claim = obs.claim;
-  return recovery?.expired_claim === true && recovery.claim_binding_changed === false
+  return recovery?.expired_claim === !live && recovery.claim_binding_changed === false
     && recovery.unsettled_execution === false && recovery.unknown_resource === false
     && at(obs.collaboration, ['claim_present']) === true && obs.collaboration?.facts_truncated === false
     && obs.runtime?.state === 'claimed' && at(obs.runtime, ['recovery_blocked']) === false
@@ -107,10 +108,10 @@ function settledAfterExpiry(obs: Observation): boolean {
     && !!obs.work_id && run.work_id === obs.work_id && !!obs.contract_hash && run.contract_hash === obs.contract_hash
     && typeof run.execution_id === 'string' && !!run.execution_id.trim()
     && typeof run.claim_id === 'string' && !!run.claim_id.trim()
-    && (claim === null || (claim?.id === run.claim_id && claim.state === 'active'
-      && claim.lease_live === false && claim.epoch_matches_current === true))
+    && ((!live && claim === null) || (claim?.id === run.claim_id && claim.state === 'active'
+      && claim.lease_live === live && claim.epoch_matches_current === true))
     && run.contract_matches_current === true && run.epoch_matches_current === true
-    && run.previous_epoch_review_required === false && run.lease_live === false
+    && run.previous_epoch_review_required === false && run.lease_live === live
     && run.state === 'succeeded' && run.terminal_reported === true
     && run.effects_settled === true && run.recovery_blocked === false;
 }
@@ -133,7 +134,7 @@ export function hasAbnormalLock(
   if (needsRecovery(obs) || claim?.epoch_matches_current === false) return true;
   if (obs && (at(obs.runtime, ['recovery', 'expired_claim']) === true
     || at(obs.collaboration, ['recovery', 'expired_claim']) === true)) {
-    return runtimeState !== 'claimed' || !settledAfterExpiry(obs);
+    return runtimeState !== 'claimed' || !settledAttempt(obs, 'expired');
   }
   if (claim?.lease_live !== false) return false;
   if (claim.state !== 'released' || claim.epoch_matches_current !== true) return true;
@@ -381,13 +382,46 @@ function intakeOnly({ obs, task, current }: NonNullable<ReturnType<typeof matchi
     && waits.checkpoint_id === progress.checkpoint_id;
 }
 
+function hasOtherWait({ task, obs, model }: NonNullable<ReturnType<typeof matchingTaskRead>>) {
+  const { dependencies, decisions } = model.input;
+  return !!task.externalWait || at(obs, ['waiting_user']) !== false || at(obs, ['dependencies_ready_advisory']) === false
+    || dependencies.coverage !== 'complete' || decisions.coverage !== 'complete'
+    || !dependencies.items || !decisions.items
+    || dependencies.items.some(edge => edge.consumerTaskId === task.id && edge.satisfied === false)
+    || decisions.items.some(item => item.taskId === task.id && item.state === 'open' && item.current !== false);
+}
+
+// An open review is a current fact even when the report that requested it has aged.
+// A role-based request does not identify a specific reviewer.
+function hasOpenReview(read: NonNullable<ReturnType<typeof matchingTaskRead>>) {
+  const { task, obs, health, current, model, snapshot } = read;
+  if (!task.id || health.state !== 'waiting' || health.reason !== 'review_pending' || hasOtherWait(read)) return false;
+  const round = latestReviewRound(model.input.reviewRounds, task.id);
+  const { review, candidate } = obs.collaboration ?? {};
+  const evidence = snapshot.result.data.acceptance_evidence;
+  const since = health.wait_since_unix_ms;
+  return health.needs_attention === false && health.wait_review_due === false
+    && task.runtimeState === 'claimed' && !task.integrated && !task.integrationRejected
+    && at(obs, ['dependencies_ready_advisory']) === true
+    && !obs.runtime?.selected_completion_id && !obs.collaboration?.integration
+    && obs.collaboration?.facts_truncated === false && candidate?.current === true && !!candidate.digest
+    && review?.state === 'open' && review.current_candidate === true && review.candidate_digest === candidate.digest
+    && !!review.id && round?.id === review.id && round.current === true && round.state === 'open'
+    && since != null && Number.isSafeInteger(since) && since >= 0 && since === round.openedAtUnixMs
+    && since === task.executionHealth?.wait_since_unix_ms && current.at_unix_ms != null && since <= current.at_unix_ms
+    && evidence?.review_state === 'open' && !evidence.facts_truncated && evidence.review_current_candidate === true
+    && evidence.candidate_current === true && evidence.candidate_digest === candidate.digest;
+}
+
 function confirmedScopedStatus(
   read: NonNullable<ReturnType<typeof matchingTaskRead>>,
   derivedTask: DerivedTask | null,
-): 'pickup' | 'running' | 'waiting' | 'ready' | 'planned' | null {
+): 'pickup' | 'running' | 'waiting' | 'ready' | 'planned' | 'review' | null {
   const { task, obs, health, current, snapshot, unstarted, model } = read;
   const report = obs.progress;
-  if (health.report_stale === true || ['failed', 'stale'].includes(snapshot.freshness.report_received.status)) return null;
+  if (snapshot.freshness.report_received.status === 'failed') return null;
+  if (hasOpenReview(read)) return 'review';
+  if (health.report_stale === true || snapshot.freshness.report_received.status === 'stale') return null;
   if (unstarted) {
     const recovery = asObject(at(obs, ['collaboration', 'recovery']));
     if (health.state !== 'inactive' || health.reason !== 'no_active_session' || health.needs_attention
@@ -431,15 +465,18 @@ function confirmedScopedStatus(
 
 // The last reporter may have been waiting for work that has since landed.
 // A historical wait can guide the next check, never establish a current dependency.
-function endedDuringDependencyWait({ obs, task, current, health }: NonNullable<ReturnType<typeof matchingTaskRead>>) {
+function endedDuringDependencyWait(read: NonNullable<ReturnType<typeof matchingTaskRead>>) {
+  const { obs, task, current, health } = read;
   const report = obs.progress;
   const waits = obs.structured_waits;
   const time = report?.reported_at_unix_ms;
   const sessionId = at(obs.execution, ['session_id']);
+  const live = obs.claim?.lease_live === true;
   return current.at_unix_ms != null && staleReportedWait(task, current.at_unix_ms)
-    && settledAfterExpiry(obs) && !obs.runtime?.selected_completion_id
+    && settledAttempt(obs, live ? 'live' : 'expired') && !obs.runtime?.selected_completion_id
+    && (!live || (health.lease_live === true && obs.session?.state === 'active' && obs.session.id === sessionId))
     && health.needs_attention === false && health.wait_review_due === false
-    && at(obs, ['waiting_user']) === false && !obs.collaboration?.review && !obs.collaboration?.candidate
+    && !hasOtherWait(read) && !obs.collaboration?.review && !obs.collaboration?.candidate
     && !obs.collaboration?.integration && !obs.collaboration?.publication && !task.integrated && !task.integrationRejected
     && task.phase === 'waiting_dependency' && report?.phase === task.phase && report.stale === true
     && report.contract_matches_current === true && report.reported_contract_hash === task.contractHash
@@ -573,7 +610,7 @@ function showApproval(
   const report = obs.progress;
   const waits = obs.structured_waits;
   const reviewer = obs.five_facts?.approved?.reviewer_actor_id;
-  return !!obs.collaboration?.candidate && obs.claim === null && settledAfterExpiry(obs)
+  return !!obs.collaboration?.candidate && obs.claim === null && settledAttempt(obs, 'expired')
     && ((health.state === 'progressing' && health.reason === 'recent_progress_report')
       || (health.state === 'unknown' && health.reason === 'no_live_claim'))
     && !!reviewer && at(report?.origin, ['actor_id']) === reviewer
