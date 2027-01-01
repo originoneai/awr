@@ -17,7 +17,7 @@ import { groupedOwnerMatches, projectOwnerNames, readsAsName } from '../core/obs
 import { reportedWaitState } from '../core/observation/reported-wait';
 import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
 import {
-  awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, reportPrecedesEvent, waitingAfterRelease,
+  awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, reportPrecedesEvent, staleReportedWait, waitingAfterRelease,
 } from '../core/overview/execution';
 import { isReviewPhase, latestCurrentReview } from '../core/overview/review';
 import { isAuthError } from '../lib/api';
@@ -92,6 +92,29 @@ function needsRecovery(obs: Observation | undefined) {
   return false;
 }
 
+// The selected session can be a reviewer's and have no claim. Match the
+// work-wide execution to the latest acquisition, never just the last success.
+function settledAfterExpiry(obs: Observation): boolean {
+  const recovery = asObject(at(obs.collaboration, ['recovery']));
+  const run = asObject(obs.execution);
+  const fence = at(obs.runtime, ['last_fence']);
+  const claim = obs.claim;
+  return recovery?.expired_claim === true && recovery.claim_binding_changed === false
+    && recovery.unsettled_execution === false && recovery.unknown_resource === false
+    && at(obs.collaboration, ['claim_present']) === true && obs.collaboration?.facts_truncated === false
+    && obs.runtime?.state === 'claimed' && at(obs.runtime, ['recovery_blocked']) === false
+    && typeof fence === 'string' && /^[1-9][0-9]*$/.test(fence) && run?.fence === fence
+    && !!obs.work_id && run.work_id === obs.work_id && !!obs.contract_hash && run.contract_hash === obs.contract_hash
+    && typeof run.execution_id === 'string' && !!run.execution_id.trim()
+    && typeof run.claim_id === 'string' && !!run.claim_id.trim()
+    && (claim === null || (claim?.id === run.claim_id && claim.state === 'active'
+      && claim.lease_live === false && claim.epoch_matches_current === true))
+    && run.contract_matches_current === true && run.epoch_matches_current === true
+    && run.previous_epoch_review_required === false && run.lease_live === false
+    && run.state === 'succeeded' && run.terminal_reported === true
+    && run.effects_settled === true && run.recovery_blocked === false;
+}
+
 /** A lease can expire without invalidating a review of the current version. */
 export function hasAbnormalLock(
   snapshot: WorkSnapshotData | null | undefined,
@@ -107,9 +130,11 @@ export function hasAbnormalLock(
   const obs = snapshot?.observation;
   const claim = obs?.claim;
   const execution = asObject(obs?.execution);
-  if (needsRecovery(obs) || claim?.epoch_matches_current === false
-    || at(obs?.runtime, ['recovery', 'expired_claim']) === true
-    || at(obs?.collaboration, ['recovery', 'expired_claim']) === true) return true;
+  if (needsRecovery(obs) || claim?.epoch_matches_current === false) return true;
+  if (obs && (at(obs.runtime, ['recovery', 'expired_claim']) === true
+    || at(obs.collaboration, ['recovery', 'expired_claim']) === true)) {
+    return runtimeState !== 'claimed' || !settledAfterExpiry(obs);
+  }
   if (claim?.lease_live !== false) return false;
   if (claim.state !== 'released' || claim.epoch_matches_current !== true) return true;
   // Cancelling before dispatch leaves no terminal report or effects to settle.
@@ -404,6 +429,28 @@ function confirmedScopedStatus(
   return status === 'running' || status === 'waiting' ? status : null;
 }
 
+// The last reporter may have been waiting for work that has since landed.
+// A historical wait can guide the next check, never establish a current dependency.
+function endedDuringDependencyWait({ obs, task, current, health }: NonNullable<ReturnType<typeof matchingTaskRead>>) {
+  const report = obs.progress;
+  const waits = obs.structured_waits;
+  const time = report?.reported_at_unix_ms;
+  const sessionId = at(obs.execution, ['session_id']);
+  return current.at_unix_ms != null && staleReportedWait(task, current.at_unix_ms)
+    && settledAfterExpiry(obs) && !obs.runtime?.selected_completion_id
+    && health.needs_attention === false && health.wait_review_due === false
+    && at(obs, ['waiting_user']) === false && !obs.collaboration?.review && !obs.collaboration?.candidate
+    && !obs.collaboration?.integration && !obs.collaboration?.publication && !task.integrated && !task.integrationRejected
+    && task.phase === 'waiting_dependency' && report?.phase === task.phase && report.stale === true
+    && report.contract_matches_current === true && report.reported_contract_hash === task.contractHash
+    && typeof sessionId === 'string' && !!sessionId.trim() && at(report.origin, ['session_id']) === sessionId
+    && typeof time === 'number' && Number.isSafeInteger(time) && time >= 0 && time <= current.at_unix_ms
+    && task.report?.reportedAtUnixMs === time && task.report.completed === false
+    && waits?.status === 'provided' && waits.contract_matches_current === true && !!waits.items?.length
+    && typeof report.checkpoint_id === 'string' && !!report.checkpoint_id.trim()
+    && waits.checkpoint_id === report.checkpoint_id && waits.reported_at_unix_ms === time;
+}
+
 // A current review belongs to a version, not to an executor's lease. The
 // review can outlast the lease or the report that asked for it.
 function reviewedVersion(
@@ -517,10 +564,28 @@ function showApproval(
     if (since !== task.executionHealth?.wait_since_unix_ms
       || !reportPrecedesEvent(since ?? task.report?.reportedAtUnixMs, decidedAt, current.at_unix_ms)) return false;
   }
-  return isReviewPhase(task.phase) && health.state === 'waiting'
-    && ['structured_wait', 'reported_ready'].includes(health.reason ?? '') && !health.needs_attention
-    && task.externalWait === null && at(obs, ['waiting_user']) === false
-    && at(obs, ['dependencies_ready_advisory']) !== false;
+  if (!isReviewPhase(task.phase) || health.needs_attention || task.externalWait !== null
+    || at(obs, ['waiting_user']) !== false || at(obs, ['dependencies_ready_advisory']) === false) return false;
+  if (health.state === 'waiting') return ['structured_wait', 'reported_ready'].includes(health.reason ?? '');
+
+  // A reviewer can leave a note without holding the executor's claim.
+  // It must not replace the decision or override a subsequent blocker.
+  const report = obs.progress;
+  const waits = obs.structured_waits;
+  const reviewer = obs.five_facts?.approved?.reviewer_actor_id;
+  return !!obs.collaboration?.candidate && obs.claim === null && settledAfterExpiry(obs)
+    && ((health.state === 'progressing' && health.reason === 'recent_progress_report')
+      || (health.state === 'unknown' && health.reason === 'no_live_claim'))
+    && !!reviewer && at(report?.origin, ['actor_id']) === reviewer
+    && report?.phase === 'reviewing' && report.contract_matches_current === true
+    && Array.isArray(report.blockers) && report.blockers.length === 0
+    && waits?.status === 'provided' && waits.contract_matches_current === true
+    && Array.isArray(waits.items) && waits.items.length === 0
+    && !!waits.checkpoint_id && waits.checkpoint_id === report.checkpoint_id
+    && waits.reported_at_unix_ms === report.reported_at_unix_ms
+    && task.report?.reportedAtUnixMs === report.reported_at_unix_ms
+    && (reportPrecedesEvent(decidedAt, task.report?.reportedAtUnixMs, current.at_unix_ms)
+      || reportPrecedesEvent(task.report?.reportedAtUnixMs, decidedAt, current.at_unix_ms));
 }
 
 export function TaskDetailPage() {
@@ -651,6 +716,8 @@ export function TaskDetailPage() {
       || (restricted && (sessionActive || scoped.task.runtimeState === 'unclaimed')))
     ? confirmedScopedStatus(scoped, derivedTask) : null;
   const scopedStatus = restricted ? confirmed : null;
+  const previousDependency = !!scoped && derivedStatus === 'unknown' && !scopedStatus
+    && dimensions.clientCapability !== 'unsupported' && endedDuringDependencyWait(scoped);
   const decision = matched ? reviewedVersion(matched, abnormalLock) : null;
   const reviewed = matched && decision?.state === 'approved' && !showApproval(matched, decision.decidedAtUnixMs)
     ? null : decision;
@@ -850,11 +917,12 @@ export function TaskDetailPage() {
                   : scopedStatus === 'pickup' ? 'unknown' : scopedStatus ?? derivedStatus,
                 reviewDecisionAtUnixMs: decision?.decidedAtUnixMs,
                 reviewed,
+                previousDependency,
                 unstarted: confirmed === 'ready',
                 awaitingProgress: !integrationRejection && awaitingProgress,
                 integrationRejection,
                 waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
-                unavailable: !overviewModel.isPending && !aligned && !scopedStatus && !integrationRejection && !reviewed,
+                unavailable: !overviewModel.isPending && !aligned && !scopedStatus && !previousDependency && !integrationRejection && !reviewed,
                 loading: overviewModel.isPending,
               }}
               references={references.length ? references : undefined}

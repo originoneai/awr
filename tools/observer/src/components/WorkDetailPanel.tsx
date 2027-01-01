@@ -345,7 +345,8 @@ function ReportRecord({ data, currentWait }: { data: WorkSnapshotData; currentWa
 
 interface ProgressProps {
   query: SnapshotQuery;
-  waitState: ReportedWaitState;
+  waitState: ReportedWaitState | 'before-review';
+  beforeReview: boolean;
   finished: boolean;
   project: string;
   hideGoals: boolean;
@@ -375,6 +376,7 @@ function resolveSnapshotTrustedAt(query: SnapshotQuery, fallback?: number | null
 function ProgressTab({
   query,
   waitState,
+  beforeReview,
   finished,
   project,
   hideGoals,
@@ -422,11 +424,6 @@ function ProgressTab({
   const repeatsWait = waitShown && visibleWaits?.some((item) => item.what === action || item.release_condition === action);
   const authoritativeStatus = query.data?.freshness?.authoritative?.status;
   const observedAt = query.data?.freshness?.authoritative?.at_unix_ms;
-  // The executor can post new instructions in the same phase after review.
-  // Compare the two service timestamps, never the client or page-read clock.
-  const beforeReview = progress?.contract_matches_current === true
-    && isReviewPhase(typeof progress.phase === 'string' ? progress.phase : null)
-    && reportPrecedesEvent(progress.reported_at_unix_ms, focus?.reviewDecisionAtUnixMs, observedAt);
   // A work-wide wait can move on while the executor's own last report stays
   // unchanged. Only a later, visible checkpoint can replace its dependency guidance.
   const beforeWait = !revisionConflict && authoritativeStatus === 'measured' && Boolean(visibleWaits?.length)
@@ -477,7 +474,7 @@ function ProgressTab({
   return (
     <div className="work-detail-overview">
       {finished ? delivery : focus?.loading ? <Spin /> : focus && (focus.integrationRejection
-        || focus.reviewed?.state === 'rejected' || !visibleWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
+        || focus.reviewed?.state === 'rejected' || waitState === 'before-review' || !visibleWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
         <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
       {!finished && (mergedConfirmed || hasLiveDeliveryStage) ? delivery : null}
@@ -870,7 +867,18 @@ export function WorkDetailPanel({
   const runtimeState = data?.runtime?.state ?? data?.observation?.runtime?.state;
   const finished = ['completed', 'verified', 'done'].includes(runtimeState ?? '')
     || Boolean(data?.observation?.runtime?.selected_completion_id) || focus?.status === 'verified';
-  const waitState = finished ? 'previous' : reportedWaitState(data?.observation, revisionConflict ? null : snapshot.data?.freshness);
+  // Only the service timestamps can establish that a review superseded the
+  // submission. Keep any waits in that report visible as history in both tabs.
+  const progress = data?.observation?.progress;
+  const waits = data?.observation?.structured_waits;
+  const beforeReview = progress?.contract_matches_current === true
+    && isReviewPhase(typeof progress.phase === 'string' ? progress.phase : null)
+    && reportPrecedesEvent(progress.reported_at_unix_ms, focus?.reviewDecisionAtUnixMs,
+      snapshot.data?.freshness.authoritative.at_unix_ms);
+  const reported = finished ? 'previous' : reportedWaitState(data?.observation, revisionConflict ? null : snapshot.data?.freshness);
+  const waitState = reported === 'current' && beforeReview && focus?.reviewed?.state === 'approved'
+    && !!progress.checkpoint_id && waits?.checkpoint_id === progress.checkpoint_id
+    && waits.reported_at_unix_ms === progress.reported_at_unix_ms ? 'before-review' : reported;
   const boundaryTrustedAt = resolveSnapshotTrustedAt(snapshot, lastTrustedAtUnixMs);
   const handleBoundaryRetry = () => {
     requestFreshProjectRead(project);
@@ -893,6 +901,7 @@ export function WorkDetailPanel({
           <ProgressTab
             query={snapshot}
             waitState={waitState}
+            beforeReview={beforeReview}
             finished={finished}
             project={project}
             hideGoals={hideGoals}

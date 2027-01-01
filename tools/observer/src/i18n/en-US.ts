@@ -931,6 +931,8 @@ const enUS: Messages = {
       focus: {
         awaitingPickup: 'Ready to start, awaiting pickup by {{who}}',
         reviewPassed: 'This version passed review',
+        attemptEnded: 'The last run ended. This task is still open.',
+        checkDependency: 'The last update reported a dependency. Ask your assistant to check the latest delivery before resuming.',
         simulatedReviewPassed: 'This version passed simulated review',
         afterReview: {
           confirmMerge: 'Merge unconfirmed. Do not submit it again.',

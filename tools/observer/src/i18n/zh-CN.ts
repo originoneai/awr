@@ -926,6 +926,8 @@ const zhCN = {
       focus: {
         awaitingPickup: '可以开始，等{{who}}接手',
         reviewPassed: '本轮复核已通过',
+        attemptEnded: '上轮工作已结束，任务尚未完成',
+        checkDependency: '上次汇报时还在等待前置工作。接续前，先让助手核对最新交付版本。',
         simulatedReviewPassed: '本轮模拟复核已通过',
         afterReview: {
           confirmMerge: '合并结果待确认，请勿重复提交',
