@@ -772,6 +772,9 @@ pub(crate) async fn dispatch_authorized(
             if let Some(raw) = &raw {
                 mcp::add_input_diagnostic(&mut error, raw, write);
             }
+            if write {
+                mark_rejected_command_input(&mut error);
+            }
             return response(StatusCode::BAD_REQUEST, error);
         }
     };
@@ -796,6 +799,7 @@ pub(crate) async fn dispatch_authorized(
             Some(c.work_id.clone()),
         ),
     };
+    let mut rejected_input = false;
     let result = tokio::time::timeout(
         Duration::from_secs(30),
         audited(&state, project, token, &action, work.as_deref(), async {
@@ -809,7 +813,8 @@ pub(crate) async fn dispatch_authorized(
                 Request::Command(c) => {
                     state
                         .commands
-                        .execute(&project.tenant_id, &project.project_id, token, c)
+                        .prepare_dispatch(&project.tenant_id, &project.project_id, token, c)
+                        .inspect_err(|_| rejected_input = true)?
                         .await
                 }
             }
@@ -840,9 +845,21 @@ pub(crate) async fn dispatch_authorized(
             if let Some(raw) = &raw {
                 mcp::add_input_diagnostic(&mut value, raw, write);
             }
+            if rejected_input {
+                mark_rejected_command_input(&mut value);
+            }
             response(status, value)
         }
         Err(_) => unavailable(),
+    }
+}
+
+/// A schema hint alone cannot distinguish a decode failure from a later domain error.
+/// A previous use of the same ID may still have committed.
+fn mark_rejected_command_input(error: &mut Value) {
+    if error["code"] == "InvalidInput" && error.get("request_reserved").is_none() {
+        error["request_reserved"] = json!(false);
+        error["reservation_scope"] = json!("this_attempt");
     }
 }
 

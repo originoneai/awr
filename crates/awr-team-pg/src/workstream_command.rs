@@ -567,6 +567,20 @@ mod tests {
     }
 
     #[test]
+    fn prepared_dispatch_stays_small_on_nested_command_stacks() {
+        let store = WorkstreamCommandStore::new("");
+        let command = session_start(json!({"conversation_id":"thread-1"}));
+        let pending = store
+            .prepare_dispatch("tenant", "project", "bearer", command)
+            .unwrap();
+        let bytes = std::mem::size_of_val(&pending);
+        assert!(
+            bytes <= 2 * std::mem::size_of::<usize>(),
+            "prepared command future occupies {bytes} bytes on the caller's stack"
+        );
+    }
+
+    #[test]
     fn session_start_action_distinguishes_a_missing_conversation_id() {
         let missing = session_start(json!({})).action().err().unwrap();
         assert!(missing.is_missing_session_start_conversation_id());
@@ -838,10 +852,38 @@ impl WorkstreamCommandStore {
         bearer: &str,
         command: WorkstreamCommand,
     ) -> PgResult<Value> {
+        self.prepare_dispatch(tenant, project, bearer, command)?
+            .await
+    }
+
+    /// Validate the wire input before any operation lookup or reservation.
+    /// Only a synchronous error here rules out a reservation by this attempt.
+    /// Polling the returned future performs the normal authorization and execution.
+    pub fn prepare_dispatch<'a>(
+        &'a self,
+        tenant: &'a str,
+        project: &'a str,
+        bearer: &'a str,
+        command: WorkstreamCommand,
+    ) -> PgResult<impl Future<Output = PgResult<Value>> + 'a> {
         let action = command.action()?;
         if serde_json::to_vec(&command).map_err(|_| invalid())?.len() > 65536 {
             return Err(invalid());
         }
+        // Keep the large dispatch state out of Result and the callers' async frames.
+        Ok(Box::pin(
+            self.dispatch(tenant, project, bearer, command, action),
+        ))
+    }
+
+    async fn dispatch(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        command: WorkstreamCommand,
+        action: Action,
+    ) -> PgResult<Value> {
         let action =
             match action {
                 Action::Delivery(action) => {

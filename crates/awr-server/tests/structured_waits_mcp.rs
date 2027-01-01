@@ -224,6 +224,117 @@ fn assert_sample_matches_graph(sample_name: &str, live: &Value) {
 }
 
 #[tokio::test]
+async fn checkpoint_rejection_only_reports_non_reservation_for_preflight_errors() {
+    let (_guard, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    let server = start(store).await;
+    let client = connect_mcp(&server.url, A).await;
+    let prep = call_mcp(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"work.prepare","work_id":"a","session_id":"session-a"}),
+        false,
+    )
+    .await;
+    let checkpoint = |party: Value, since: i64| {
+        json!(command(
+            &prep,
+            "wait-boundary",
+            "session.checkpoint",
+            json!({
+                "session_id":"session-a", "expected_session_version":"1",
+                "context_hash":prep["data"]["context_hash"],
+                "next_action":"Follow up with billing", "open_loops":[],
+                "progress":{
+                    "phase":"blocked", "summary":"Waiting for the export",
+                    "waits":[{
+                        "waiting_on":party, "what":"Export marker 8247", "since_unix_ms":since,
+                        "release_condition":"Export confirmed"
+                    }]
+                }
+            })
+        ))
+    };
+    // Compare business state separately from the access audit of each rejected call.
+    let state = || async {
+        admin.query_one(
+            "SELECT jsonb_build_object('revision',p.project_revision,'version',s.session_version,
+                'latest',s.latest_checkpoint_id,
+                'checkpoints',(SELECT count(*) FROM awr_team.checkpoints WHERE tenant_id=$1 AND project_id=$2 AND session_id=s.id),
+                'operations',(SELECT count(*) FROM awr_team.operations WHERE tenant_id=$1 AND project_id=$2 AND request_id='wait-boundary'))
+             FROM awr_team.projects p JOIN awr_team.sessions s ON s.tenant_id=p.tenant_id AND s.project_id=p.id
+             WHERE p.tenant_id=$1 AND p.id=$2 AND s.id='session-a'",
+            &[&TENANT, &PROJECT],
+        ).await.unwrap().get::<_, Value>(0)
+    };
+    let before = state().await;
+    assert_eq!(before["operations"], 0);
+    let since = 1_731_542_400_000_i64;
+    let missing = json!({"kind":"group"});
+    let oversized = "名".repeat(81);
+    for (party, field, constraint) in [
+        (missing.clone(), "name", "required"),
+        (json!({"kind":"group","name":42}), "name", "type"),
+        (
+            json!({"kind":"unlisted-party","name":"Billing"}),
+            "kind",
+            "enum",
+        ),
+        (
+            json!({"kind":"group","name":oversized}),
+            "name",
+            "maxLength",
+        ),
+    ] {
+        let error = call_mcp(&client, "awr_team_command", checkpoint(party, since), true).await;
+        assert_eq!(error["code"], "InvalidInput");
+        assert_eq!(
+            error["invalid_field"],
+            format!("/args/progress/waits/0/waiting_on/{field}")
+        );
+        assert_eq!(error["constraint"], constraint);
+        assert_eq!(error["request_reserved"], false);
+        assert_eq!(error["reservation_scope"], "this_attempt");
+        for marker in ["Export marker 8247", "unlisted-party", "名"] {
+            assert!(!error.to_string().contains(marker));
+        }
+        assert_eq!(state().await, before);
+    }
+
+    // The maximum valid timestamp passes static checks but exceeds the database clock.
+    let valid = json!({"kind":"group","name":"名".repeat(80)});
+    let future = checkpoint(valid.clone(), 4_102_444_800_000);
+    let error = call_mcp(&client, "awr_team_command", future, true).await;
+    assert_eq!(error["code"], "InvalidInput");
+    assert!(error.get("request_reserved").is_none());
+    assert!(error.get("reservation_scope").is_none());
+    assert!(!error.to_string().contains("Export marker 8247"));
+    assert_eq!(state().await, before);
+
+    let corrected = checkpoint(valid, since);
+    let saved = call_mcp(&client, "awr_team_command", corrected.clone(), false).await;
+    assert_eq!(saved["replayed"], false);
+    assert_eq!(saved["receipt"]["data"]["session_version"], "2");
+    let after = state().await;
+    assert_eq!(after["operations"], 1);
+    assert_eq!(after["latest"], saved["receipt"]["data"]["checkpoint_id"]);
+    // An invalid call cannot erase a previous use of the same request ID.
+    let error = call_mcp(
+        &client,
+        "awr_team_command",
+        checkpoint(missing, since),
+        true,
+    )
+    .await;
+    assert_eq!(error["request_reserved"], false);
+    assert_eq!(error["reservation_scope"], "this_attempt");
+    let replay = call_mcp(&client, "awr_team_command", corrected, false).await;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["receipt"], saved["receipt"]);
+    assert_eq!(state().await, after);
+}
+
+#[tokio::test]
 async fn structured_waits_mcp_and_web_reads_match_verbatim_samples() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
@@ -311,7 +422,7 @@ async fn structured_waits_mcp_and_web_reads_match_verbatim_samples() {
     .await;
     assert_eq!(write_a["execution_authorized"], false);
 
-    // 3. Reject unknown waiting_on.kind and oversized name through real MCP awr_team_command.
+    // 3. Reject unknown waiting_on.kind through real MCP awr_team_command.
     let bad_kind = call_mcp(
         &client,
         "awr_team_command",
