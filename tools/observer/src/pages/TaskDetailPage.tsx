@@ -593,34 +593,51 @@ function reviewedVersion(
 // A later wait can take priority in the headline while the decision still
 // retires the earlier submission request.
 function showApproval(
-  { task, obs, health, current }: NonNullable<ReturnType<typeof matchingTaskRead>>,
-  decidedAt: number | null,
+  read: NonNullable<ReturnType<typeof matchingTaskRead>>,
+  decision: NonNullable<ReturnType<typeof reviewedVersion>>,
 ) {
+  const { task, obs, health, current, snapshot } = read;
+  const { decidedAtUnixMs: decidedAt } = decision;
   if (obs.collaboration?.candidate === null) {
     const since = health.wait_since_unix_ms;
     if (since !== task.executionHealth?.wait_since_unix_ms
       || !reportPrecedesEvent(since ?? task.report?.reportedAtUnixMs, decidedAt, current.at_unix_ms)) return false;
   }
-  if (!isReviewPhase(task.phase) || health.needs_attention || task.externalWait !== null
+  if (health.needs_attention || task.externalWait !== null
     || at(obs, ['waiting_user']) !== false || at(obs, ['dependencies_ready_advisory']) === false) return false;
-  if (health.state === 'waiting') return ['structured_wait', 'reported_ready'].includes(health.reason ?? '');
+  const integrating = task.phase === 'integrating';
+  if (!integrating && !isReviewPhase(task.phase)) return false;
+  if (health.state === 'waiting') return !integrating && ['structured_wait', 'reported_ready'].includes(health.reason ?? '');
 
-  // A reviewer can leave a note without holding the executor's claim.
-  // It must not replace the decision or override a subsequent blocker.
+  // Review and delivery can continue after the executor's claim expires.
+  // Only a report and its matching empty wait list can accompany the decision.
   const report = obs.progress;
   const waits = obs.structured_waits;
+  if (!obs.collaboration?.candidate || obs.claim !== null || !settledAttempt(obs, 'expired')
+    || report?.contract_matches_current !== true || !Array.isArray(report.blockers) || report.blockers.length
+    || waits?.status !== 'provided' || waits.contract_matches_current !== true
+    || !Array.isArray(waits.items) || waits.items.length
+    || !waits.checkpoint_id || waits.checkpoint_id !== report.checkpoint_id
+    || waits.reported_at_unix_ms !== report.reported_at_unix_ms
+    || task.report?.reportedAtUnixMs !== report.reported_at_unix_ms) return false;
+  const recent = health.state === 'progressing' && health.reason === 'recent_progress_report';
+  if (integrating) {
+    // The current session reports the handoff. The version-bound review and
+    // confirmed merge establish the outcome, never the reporter's role.
+    const session = obs.session;
+    return recent && decision.next === 'completion' && task.integrated === true
+      && health.wait_review_due === false && !hasOtherWait(read)
+      && report.phase === task.phase && report.reported_contract_hash === task.contractHash
+      && report.stale === false && !task.report?.stale && snapshot.freshness.report_received.status === 'measured'
+      && snapshot.freshness.report_received.at_unix_ms === report.reported_at_unix_ms
+      && session?.state === 'active' && ['id', 'actor_id', 'client_id'].every((key) =>
+        typeof session[key] === 'string' && session[key].trim() !== ''
+        && session[key] === at(report.origin, [key === 'id' ? 'session_id' : key]))
+      && reportPrecedesEvent(decidedAt, task.report?.reportedAtUnixMs, current.at_unix_ms);
+  }
   const reviewer = obs.five_facts?.approved?.reviewer_actor_id;
-  return !!obs.collaboration?.candidate && obs.claim === null && settledAttempt(obs, 'expired')
-    && ((health.state === 'progressing' && health.reason === 'recent_progress_report')
-      || (health.state === 'unknown' && health.reason === 'no_live_claim'))
-    && !!reviewer && at(report?.origin, ['actor_id']) === reviewer
-    && report?.phase === 'reviewing' && report.contract_matches_current === true
-    && Array.isArray(report.blockers) && report.blockers.length === 0
-    && waits?.status === 'provided' && waits.contract_matches_current === true
-    && Array.isArray(waits.items) && waits.items.length === 0
-    && !!waits.checkpoint_id && waits.checkpoint_id === report.checkpoint_id
-    && waits.reported_at_unix_ms === report.reported_at_unix_ms
-    && task.report?.reportedAtUnixMs === report.reported_at_unix_ms
+  return (recent || (health.state === 'unknown' && health.reason === 'no_live_claim'))
+    && !!reviewer && at(report.origin, ['actor_id']) === reviewer && report.phase === 'reviewing'
     && (reportPrecedesEvent(decidedAt, task.report?.reportedAtUnixMs, current.at_unix_ms)
       || reportPrecedesEvent(task.report?.reportedAtUnixMs, decidedAt, current.at_unix_ms));
 }
@@ -756,7 +773,7 @@ export function TaskDetailPage() {
   const previousDependency = !!scoped && derivedStatus === 'unknown' && !scopedStatus
     && dimensions.clientCapability !== 'unsupported' && endedDuringDependencyWait(scoped);
   const decision = matched ? reviewedVersion(matched, abnormalLock) : null;
-  const reviewed = matched && decision?.state === 'approved' && !showApproval(matched, decision.decidedAtUnixMs)
+  const reviewed = matched && decision?.state === 'approved' && !showApproval(matched, decision)
     ? null : decision;
   const review = observation?.collaboration?.review;
   // The latest report may still ask for a review which has already passed.

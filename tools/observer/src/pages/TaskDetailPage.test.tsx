@@ -163,6 +163,7 @@ function stubTaskMocks({
   snapshotRevision,
   versions,
   snapshotFreshness = 'measured',
+  received = FRESHNESS.report_received,
   snapshotContract,
   publishedContract,
   runtimeState,
@@ -183,6 +184,7 @@ function stubTaskMocks({
   snapshotRevision?: string;
   versions?: { project_revision: string; source_snapshot_id: string; coordinator_epoch: string };
   snapshotFreshness?: string;
+  received?: { status: string; at_unix_ms?: number };
   snapshotContract?: string;
   publishedContract?: Record<string, unknown>;
   runtimeState?: string | null;
@@ -281,7 +283,8 @@ function stubTaskMocks({
               required_specs: [],
             },
           },
-          freshness: { ...FRESHNESS, authoritative: { ...FRESHNESS.authoritative, ...versions, status: snapshotFreshness } },
+          freshness: { ...FRESHNESS, report_received: received,
+            authoritative: { ...FRESHNESS.authoritative, ...versions, status: snapshotFreshness } },
         });
       }
       if (body.query.op === 'review.inspect') {
@@ -1769,6 +1772,66 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     renderTaskDetail('/tasks/T-200?scope=P-001');
     const focus = await screen.findByTestId('task-focus');
     expect(focus.textContent?.includes(i18n.t('plan.detail.focus.afterReview.merge'))).toBe(visible);
+  });
+
+  const handoffNext = '核对主线上的退款金额并记录结果';
+  const handoffFocus = '.task-focus:not(.task-focus-delivery)';
+  function deliveryHandoff({
+    measured = false, blocked = false, waiting = false, waitingUser = false,
+    actor = 'coordinator', client = 'delivery-client', session = 's3', current = true,
+    integrated = true, reportFreshness = 'measured', receivedAt = NOW - 30,
+  } = {}) {
+    const health = { state: 'progressing', reason: 'recent_progress_report', needs_attention: false, wait_review_due: false };
+    const stamp = { checkpoint_id: 'delivery', reported_at_unix_ms: NOW - 30, contract_matches_current: true };
+    const phase = 'integrating';
+    const model = reviewedTask({
+      measured, received: { status: reportFreshness, at_unix_ms: receivedAt },
+      facts: mergedFacts, publishedContract: workspaceContract,
+      approval: { reviewer_actor_id: 'reviewer' }, review: { author_actor_id: 'writer' },
+      collaboration: { ...repositoryRoute, claim_present: true, recovery: elapsedRecovery,
+        integration: { state: 'confirmed', current_binding: current } },
+      observationOverrides: {
+        runtime: elapsedRuntime, claim: null, waiting_user: waitingUser, execution_health: health,
+        execution: { ...elapsedExecution, origin: { session_id: 's1', actor_id: 'writer' } },
+        session: { id: 's3', actor_id: 'coordinator', client_id: 'delivery-client', state: 'active' },
+        progress: { ...stamp, phase, origin: { session_id: session, actor_id: actor, client_id: client }, reported_contract_hash: 'c1',
+          stale: false, summary: '退款计算已合入主线', next_action: handoffNext, blockers: blocked ? ['缺少退款凭证'] : [] },
+        structured_waits: waiting ? nextWait : { ...stamp, status: 'provided', items: [] },
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { phase, integrated, executionHealth: health,
+      report: { completed: false, stale: false, reportedAtUnixMs: stamp.reported_at_unix_ms } });
+    Object.assign(model.input.reviewRounds.items[0], { reviewerActorId: 'reviewer' });
+  }
+
+  it.each(['zh-CN', 'en-US'])('keeps the reviewed outcome and the later delivery handoff together in %s', async language => {
+    await i18n.changeLanguage(language);
+    deliveryHandoff({ measured: language === 'en-US' });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('delivery-step-integration');
+    const focus = container.querySelector(handoffFocus)!;
+    expect.soft(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect.soft(focus.querySelector('.task-focus-instruction')?.textContent).toBe(i18n.t('plan.detail.focus.afterReview.completion'));
+    expect(container.querySelector('.work-detail-next + span')?.textContent).toBe(handoffNext);
+  });
+
+  it.each([
+    { blocked: true }, { waitingUser: true }, { actor: 'another-reporter' }, { client: 'another-client' }, { current: false },
+    { session: 'another-session' }, { integrated: false }, { receivedAt: NOW - 80 },
+    { reportFreshness: 'stale' }, { reportFreshness: 'failed' }, { reportFreshness: 'not_measured' },
+  ])('does not promote a blocked or mismatched delivery handoff %o', async change => {
+    deliveryHandoff(change);
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('delivery-step-integration');
+    const focus = container.querySelector(handoffFocus)!;
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.completion'));
+  });
+
+  it('shows a newer independent wait ahead of a delivery handoff', async () => {
+    deliveryHandoff({ waiting: true });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(nextWait.items[0].what);
+    expect(container.querySelector(handoffFocus)).toBeNull();
   });
 
   it.each([true, false])('retains the approval alongside only an earlier submission wait (earlier=%s)', async earlier => {
