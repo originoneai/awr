@@ -2584,10 +2584,21 @@ async fn legacy_acquisition_and_persistence_kernel_share_the_task_lock() {
 
 #[tokio::test]
 async fn controlled_accepted_handoff_allows_a_successor_agent_to_continue_ownership() {
+    check_successor(OTHER_AGENT, "worker-alt", "bind-alt", false).await;
+}
+
+#[tokio::test]
+async fn execution_handoff_to_another_client_fences_the_previous_client_of_the_same_agent() {
+    for release in [false, true] {
+        check_successor(OTHER_CLIENT, "agent", "bind-a", release).await;
+    }
+}
+
+async fn check_successor(receiver: &str, agent: &str, binding: &str, release: bool) {
     let (_guard, admin, db, store) = setup().await;
     enable_writes(&admin).await;
     members(&admin, &db).await;
-    store
+    let first = store
         .commands()
         .execute(
             TENANT,
@@ -2597,13 +2608,31 @@ async fn controlled_accepted_handoff_allows_a_successor_agent_to_continue_owners
         )
         .await
         .unwrap();
-    let alt = start(&store, OTHER_AGENT, "a", "alternate-session").await;
+    let alt = start(&store, receiver, "a", "alternate-session").await;
     admin
         .batch_execute(
             "UPDATE awr_team.claims SET expires_at=clock_timestamp()-interval '1 second'",
         )
         .await
         .unwrap();
+    if release {
+        let p = prepare(&store, A, "a").await;
+        store
+            .commands()
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                lease_change(
+                    &p,
+                    &first["receipt"]["data"],
+                    "release-before-transfer",
+                    "claim.release",
+                ),
+            )
+            .await
+            .unwrap();
+    }
     let mut q = query("work.prepare");
     q.work_id = Some("a".into());
     q.session_id = Some("session-a".into());
@@ -2612,32 +2641,59 @@ async fn controlled_accepted_handoff_allows_a_successor_agent_to_continue_owners
     let checkpoint = store.commands().execute(TENANT,PROJECT,A,command(&p,"checkpoint","session.checkpoint",json!({
         "session_id":"session-a","expected_session_version":"1","context_hash":p["data"]["context_hash"],
         "next_action":"Hand over implementation to the alternate Agent","open_loops":[]}))).await.unwrap();
-    let successor = json!({"kind":"agent_run","person_id":"alice","agent_id":"worker-alt","binding_id":"bind-alt"});
+    let successor =
+        json!({"kind":"agent_run","person_id":"alice","agent_id":agent,"binding_id":binding});
     let proposed = store.commands().execute(TENANT,PROJECT,A,command(&prepare(&store,A,"a").await,"propose","handoff.propose",json!({
         "session_id":"session-a","expected_session_version":checkpoint["receipt"]["data"]["session_version"],
         "handoff_id":"agent-transfer","kind":"execution","to_person_id":"alice",
         "proposed_successor":successor}))).await.unwrap();
-    let inspected = store.commands().execute(TENANT,PROJECT,OTHER_AGENT,command(&prepare(&store,OTHER_AGENT,"a").await,"inspect","handoff.inspect",json!({
+    let inspected = store.commands().execute(TENANT,PROJECT,receiver,command(&prepare(&store,receiver,"a").await,"inspect","handoff.inspect",json!({
         "session_id":alt,"expected_session_version":"1","handoff_id":"agent-transfer","expected_handoff_version":proposed["receipt"]["data"]["version"],
         "inspector_person_id":"alice"}))).await.unwrap();
     assert_eq!(
         inspected["receipt"]["data"]["prepared_context"]["data"]["context_complete"],
         true
     );
-    let p = prepare(&store, OTHER_AGENT, "a").await;
-    let accepted = store.commands().execute(TENANT,PROJECT,OTHER_AGENT,command(&p,"accept-handoff","handoff.accept",json!({
+    let p = prepare(&store, receiver, "a").await;
+    let accepted = store.commands().execute(TENANT,PROJECT,receiver,command(&p,"accept-handoff","handoff.accept",json!({
         "session_id":alt,"expected_session_version":"1","handoff_id":"agent-transfer","expected_handoff_version":inspected["receipt"]["data"]["version"],
         "acceptor_person_id":"alice","successor_execution":successor,
         "inspection_request_id":inspected["receipt"]["data"]["inspection_request_id"],
         "expected_current_fence":p["data"]["runtime"]["last_fence"]}))).await.unwrap();
     assert_eq!(accepted["receipt"]["data"]["status"], "accepted");
-    let p = prepare(&store, OTHER_AGENT, "a").await;
-    let claimed = store.commands().execute(TENANT,PROJECT,OTHER_AGENT,command(&p,"successor-claim","claim.acquire",json!({
+    // Even a client acting for the same person and Agent must respect
+    // the newer acceptance instead of reusing its earlier claim.
+    let old = prepare(&store, A, "a").await;
+    let before = snapshot(&admin).await;
+    let denied = store
+        .commands()
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &old,
+                "former-claim",
+                "claim.acquire",
+                json!({"session_id":"session-a",
+        "expected_session_version":checkpoint["receipt"]["data"]["session_version"],
+        "expected_work_version":old["data"]["runtime"]["work_version"], "ttl_seconds":60}),
+            ),
+        )
+        .await;
+    assert!(matches!(denied, Err(PgError::ClaimHeld)), "{denied:?}");
+    assert_eq!(snapshot(&admin).await, before);
+    assert_eq!(
+        old["data"]["responsibility"]["current_executor_matches_client"],
+        false
+    );
+    let p = prepare(&store, receiver, "a").await;
+    let claimed = store.commands().execute(TENANT,PROJECT,receiver,command(&p,"successor-claim","claim.acquire",json!({
         "session_id":alt,"expected_session_version":"1","expected_work_version":p["data"]["runtime"]["work_version"],"ttl_seconds":60}))).await.unwrap();
     assert_eq!(claimed["current_responsibility"]["owner"], "alice");
     assert_eq!(
         claimed["current_responsibility"]["current_executor"]["agent_id"],
-        "worker-alt"
+        agent
     );
     assert_eq!(claimed["execution_authorized"], false);
 }

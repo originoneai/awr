@@ -628,7 +628,12 @@ execution admission required before the successor runs local effects.
 
 Execution handoff preserves the original owner; responsibility handoff transfers
 ownership and clears the settled predecessor's execution admission. Both fence
-the predecessor and retain original execution/evidence attribution. Exact replay
+the predecessor and retain original execution/evidence attribution. When
+someone else remains responsible, the accepted executor's client sees
+`responsibility.relation: executing_for_other`. Follow the current guidance:
+`awr team pickup` can obtain a fresh lease and `awr team execution start` checks
+admission again. A different client cannot take over from the same person's
+name alone. Exact replay
 returns historical facts and grants no new lease or execution. The lower-level
 `HandoffStore` is a trusted operator persistence API; it is not a remote member
 entry point and does not establish authenticated package consumption.

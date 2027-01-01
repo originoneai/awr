@@ -1,4 +1,5 @@
 //! One bounded, deterministic next-step hint. Advice never grants execution.
+use crate::workstream_command::task_intake::continuation;
 use awr_core::Id;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -349,7 +350,7 @@ fn attach_command_base(
 pub(crate) fn prepare_execution_hint() -> Value {
     json!({"code":"prepare_execution",
         "when":"your current live claim has no execution",
-        "because":["the active own session and current executor match task ownership"],
+        "because":["the active session and current executor match this client"],
         "action":{"op":"execution.prepare",
             "note":"Bound CLI: awr team execution start --help. Prepare your execution with current work/session/claim versions, a measured input_digest and declared_scope from the contract. Preparation does not admit effects; execution.start must succeed before editing or running work."},
         "recheck_on":"execution preparation, claim, contract, scope or authority changes"})
@@ -519,7 +520,7 @@ pub(super) fn with_collaboration(
         .as_ref()
         .is_some_and(|hint| hint["code"] == "integration_rejected")
         && data["collaboration"]["integration"]["target_changed"] == true
-        && data["responsibility"]["relation"] == "owned_by_me"
+        && continuation(&data["responsibility"])
         && data["responsibility"]["coordination_allowed_advisory"] == true
     {
         return rejected_integration(data, owns_session, fallback);
@@ -852,7 +853,7 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             "At the next checkpoint include known client_info and supported/unsupported/unknown observations; never guess model or usage.",
             "client, model or capability changes",
         )
-    } else if data["responsibility"]["relation"] == "owned_by_me"
+    } else if continuation(&data["responsibility"])
         && data["responsibility"]["current_executor_matches_client"] == true
         && claim["state"] == "active"
         && claim["lease_live"] == true
@@ -866,7 +867,7 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             ));
         }
         return hint;
-    } else if data["responsibility"]["relation"] == "owned_by_me"
+    } else if continuation(&data["responsibility"])
         && data["responsibility"]["current_executor_matches_client"] == true
         && claim["state"] == "active"
         && claim["lease_live"] == true

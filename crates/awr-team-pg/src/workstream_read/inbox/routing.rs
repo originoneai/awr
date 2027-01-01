@@ -120,7 +120,7 @@ pub(super) fn current(
     {
         return hint;
     }
-    let own = data["responsibility"]["relation"] == "owned_by_me";
+    let own = continuation(&data["responsibility"]);
     let released = ready
         && data["has_required_dependencies"] == true
         && health["reason"] == "reported_dependency"

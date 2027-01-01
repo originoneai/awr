@@ -308,7 +308,9 @@ pub(crate) async fn require_dependency_adopter(
                 || pending.detail != ASSIGNMENT
                 || pending.person_id.as_ref() != Some(actor.person_id())
         })
-        || !client_may_continue(tx, tenant, project, auth, &task).await?
+        || !client_continuation(tx, tenant, project, auth, &task)
+            .await?
+            .allowed
     {
         return Err(PgError::ClaimHeld);
     }
@@ -630,36 +632,73 @@ pub(crate) async fn require_executor(
     {
         return Err(PgError::ClaimHeld);
     }
-    if !client_may_continue(tx, tenant, project, auth, &task).await? {
+    if !client_continuation(tx, tenant, project, auth, &task)
+        .await?
+        .allowed
+    {
         return Err(PgError::ClaimHeld);
     }
     Ok(())
 }
 
-async fn client_may_continue(
+struct ClientContinuation {
+    allowed: bool,
+    execution_transferred: bool,
+}
+
+async fn client_continuation(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     auth: &ReaderAuthority,
     task: &TaskResponsibility,
-) -> PgResult<bool> {
-    if let Some(r) = tx.query_opt("SELECT c.actor_id,s.client_id,c.state FROM awr_team.claims c
+) -> PgResult<ClientContinuation> {
+    let latest = tx.query_opt("SELECT c.actor_id=$4 AND s.client_id=$5, c.state FROM awr_team.claims c
         JOIN awr_team.sessions s ON s.tenant_id=c.tenant_id AND s.project_id=c.project_id AND s.id=c.session_id
         WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.scope_id='main' AND c.work_id=$3 ORDER BY c.fence DESC LIMIT 1",
-        &[&tenant,&project,&task.work_item_id]).await? {
-        if r.get::<_,String>(0) != auth.actor_id || r.get::<_,String>(1) != auth.client_id {
-            let accepted: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM awr_team.operations
-                WHERE tenant_id=$1 AND project_id=$2 AND actor_id=$3 AND client_id=$4 AND op='handoff.accept' AND state='committed'
-                  AND result_json->>'work_id'=$5 AND result_json->'data'->>'status'='accepted'
-                  AND result_json->'data'->>'responsibility_version'=$6)",
-                &[&tenant,&project,&auth.actor_id,&auth.client_id,&task.work_item_id,&task.version.to_string()]).await?.get(0);
-            let prior_state: String = r.get(2);
-            if !accepted || !matches!(prior_state.as_str(), "handed_off" | "released" | "expired") {
-                return Ok(false);
-            }
-        }
+        &[&tenant,&project,&task.work_item_id,&auth.actor_id,&auth.client_id]).await?;
+    if latest.is_none() && task.version == 0 {
+        // An untouched pool item has neither a previous client nor a handoff.
+        return Ok(ClientContinuation {
+            allowed: true,
+            execution_transferred: false,
+        });
     }
-    Ok(true)
+    // An acceptance supersedes even a matching previous client. Two clients
+    // may use the very same member and Agent binding. Neither an old claim
+    // nor a stale executor on a reassigned task proves current acceptance.
+    let accepted = tx.query_opt("SELECT o.actor_id=$4 AND o.client_id=$5, h.kind,
+            h.accepted_successor_json=$7::jsonb AS same_executor
+        FROM awr_team.team_handoffs h JOIN awr_team.operations o
+          ON o.tenant_id=h.tenant_id AND o.project_id=h.project_id AND o.request_id=h.accept_request_key
+        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND h.status='accepted'
+          AND o.op='handoff.accept' AND o.state='committed' AND o.result_json->>'work_id'=h.work_id
+          AND o.result_json->'data'->>'handoff_id'=h.id AND o.result_json->'data'->>'status'='accepted'
+          AND o.result_json->'data'->>'responsibility_version'=$6",
+        &[&tenant,&project,&task.work_item_id,&auth.actor_id,&auth.client_id,&task.version.to_string(),
+          &json!(task.current_executor)]).await?;
+    let execution_transferred = accepted.as_ref().is_some_and(|row| {
+        row.get::<_, &str>(1) == "execution"
+            && row.get::<_, Option<bool>>("same_executor") == Some(true)
+    });
+    let prior_permits = latest.as_ref().is_none_or(|row| {
+        let same_client = row.get::<_, bool>(0);
+        let state = row.get::<_, &str>(1);
+        if accepted.is_some() {
+            same_client || matches!(state, "handed_off" | "released" | "expired")
+        } else {
+            same_client && state != "handed_off"
+        }
+    });
+    let allowed = prior_permits
+        && accepted.as_ref().is_none_or(|row| {
+            row.get::<_, bool>(0)
+                && (row.get::<_, &str>(1) == "responsibility" || execution_transferred)
+        });
+    Ok(ClientContinuation {
+        allowed,
+        execution_transferred,
+    })
 }
 
 pub(crate) async fn read_state(
@@ -714,12 +753,21 @@ pub(crate) async fn read_state(
     let owns = actor
         .as_ref()
         .is_some_and(|a| task.owner.as_ref() == Some(a.person_id()));
-    let permitted_executor = match &actor {
-        Some(a) if task.current_executor.as_ref().is_none_or(|e| e == a) => {
-            client_may_continue(tx, tenant, project, auth, &task).await?
-        }
-        _ => false,
+    let matches_executor = actor
+        .as_ref()
+        .is_some_and(|a| task.current_executor.as_ref().is_none_or(|e| e == a));
+    let client = if matches_executor || owns {
+        Some(client_continuation(tx, tenant, project, auth, &task).await?)
+    } else {
+        None
     };
+    let permitted_executor = matches_executor && client.as_ref().is_some_and(|c| c.allowed);
+    let transferred = client.is_some_and(|c| c.execution_transferred)
+        && task
+            .owner
+            .as_ref()
+            .zip(task.current_executor.as_ref())
+            .is_some_and(|(owner, executor)| owner != executor.person_id());
     let relation = if let Some(pending) = &task.pending {
         if pending.kind == ResponsibilityPendingKind::NoAcceptor && pending.detail == ASSIGNMENT {
             if owns {
@@ -734,6 +782,10 @@ pub(crate) async fn read_state(
         "pool"
     } else if owns && permitted_executor {
         "owned_by_me"
+    } else if transferred && owns {
+        "executed_by_other"
+    } else if transferred && permitted_executor {
+        "executing_for_other"
     } else if owns {
         "handoff_required"
     } else {
@@ -759,6 +811,14 @@ pub(crate) async fn read_state(
                 .is_ok()
     );
     Ok(data)
+}
+
+/// Relations eligible for continuation advice. This never grants a lease.
+pub(crate) fn continuation(responsibility: &Value) -> bool {
+    matches!(
+        responsibility["relation"].as_str(),
+        Some("owned_by_me" | "executing_for_other")
+    )
 }
 
 /// Guide intake from the published definition and current responsibility.
@@ -802,6 +862,10 @@ pub(crate) fn guidance(data: &Value, fallback: Value) -> Value {
         .as_str()
         .unwrap_or("unknown");
     let (op, note) = match relation {
+        "executed_by_other" => (
+            "work.observe",
+            "The other member accepted the work. Follow their progress while you remain responsible.",
+        ),
         "assigned_to_other" | "owned_by_other" => (
             "work.next",
             "This task belongs to another member. Select your assignment or an available task.",
@@ -810,12 +874,14 @@ pub(crate) fn guidance(data: &Value, fallback: Value) -> Value {
             "work.recovery",
             "Inspect the pending responsibility and request controlled handoff before claiming.",
         ),
-        "pool" | "assigned_to_me" | "owned_by_me"
+        "pool" | "assigned_to_me" | "owned_by_me" | "executing_for_other"
             if data["responsibility"]["coordination_allowed_advisory"] != true =>
         {
             return crate::workstream_read::inspect_only();
         }
-        "pool" | "assigned_to_me" | "owned_by_me" if data["claim"]["lease_live"] != true => {
+        "pool" | "assigned_to_me" | "owned_by_me" | "executing_for_other"
+            if data["claim"]["lease_live"] != true =>
+        {
             let owns_session =
                 data["session"]["state"] == "active" && fallback["code"] != "other_client_session";
             if !owns_session {
@@ -836,7 +902,7 @@ pub(crate) fn guidance(data: &Value, fallback: Value) -> Value {
             } else {
                 (
                     "claim.acquire",
-                    "Continue your owned task with current work versions after checking dependencies and settled effects.",
+                    "Get a fresh lease for your work using current versions after checking dependencies and settled effects.",
                 )
             }
         }

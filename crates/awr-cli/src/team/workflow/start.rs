@@ -167,8 +167,7 @@ fn plan(
     if data["work_id"] != args.work
         || data["context_complete"] != true
         || data["definition_state"] != "enabled"
-        || owner["relation"] != "owned_by_me"
-        || owner["current_executor_matches_client"] != true
+        || !can_continue_execution(owner)
         || owner["coordination_allowed_advisory"] != true
         || session.is_some_and(|id| id != sid)
         || obs["session"]["state"] != "active"

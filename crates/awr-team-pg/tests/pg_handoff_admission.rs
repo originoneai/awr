@@ -40,7 +40,13 @@ async fn start_session(store: &WorkstreamReadStore, token: &str, name: &str) -> 
             TENANT,
             PROJECT,
             token,
-            command(&p, name, "session.start", json!({"conversation_id":name})),
+            command(
+                &p,
+                name,
+                "session.start",
+                json!({"conversation_id":name,
+            "client_info":{"product":"Handoff fixture","capabilities":{"progress":"supported"}}}),
+            ),
         )
         .await
         .unwrap()["receipt"]["data"]["session_id"]
@@ -183,6 +189,20 @@ async fn accept(store: &WorkstreamReadStore, trial: &Trial) -> WorkstreamCommand
     command(&p, "accept", "handoff.accept", args)
 }
 
+async fn next_task(store: &WorkstreamReadStore, token: &str) -> Value {
+    let page = store
+        .query(TENANT, PROJECT, token, query("work.next"))
+        .await
+        .unwrap();
+    page["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["work_id"] == "a")
+        .unwrap()
+        .clone()
+}
+
 #[tokio::test]
 async fn inspected_transfer_preserves_owner_and_replay_never_grants_another_lease() {
     let (_guard, admin, _, store) = setup().await;
@@ -212,7 +232,20 @@ async fn inspected_transfer_preserves_owner_and_replay_never_grants_another_leas
         "receiver"
     );
     assert_eq!(accepted["execution_authorized"], false);
+    let next = next_task(&store, B).await;
+    assert_eq!(next["navigation"], "prepare");
+    assert_eq!(next["suggested_action"], "resume");
+    assert_eq!(next["responsibility"]["relation"], "executing_for_other");
+    assert_eq!(next["responsibility"]["owner"], "agent");
+    assert_eq!(
+        next["responsibility"]["current_executor"]["person_id"],
+        "receiver"
+    );
+    let owner = next_task(&store, A).await;
+    assert_eq!(owner["responsibility"]["relation"], "executed_by_other");
+    assert_eq!(owner["suggested_action"], "observe");
     let p = scoped(&store, B, &t.receiver).await;
+    assert_eq!(p["data"]["guidance"]["action"]["op"], "claim.acquire");
     let claimed = store
         .commands()
         .execute(
@@ -230,6 +263,41 @@ async fn inspected_transfer_preserves_owner_and_replay_never_grants_another_leas
         .await
         .unwrap();
     assert_ne!(claimed["receipt"]["data"]["claim_id"], t.claim["claim_id"]);
+    let fresh = scoped(&store, B, &t.receiver).await;
+    assert_eq!(fresh["data"]["responsibility"]["owner"], "agent");
+    assert_eq!(
+        fresh["data"]["guidance"]["action"]["op"],
+        "execution.prepare"
+    );
+    // Follow the returned commands with only the caller's missing inputs.
+    let mut prep = fresh["data"]["guidance"]["action"]["command_base"].clone();
+    prep["request_id"] = json!("successor-prepare");
+    prep["args"]["input_digest"] = json!("b".repeat(64));
+    prep["args"]["declared_scope"] = json!(["src/api"]);
+    store
+        .commands()
+        .execute(TENANT, PROJECT, B, serde_json::from_value(prep).unwrap())
+        .await
+        .unwrap();
+    let prepared = scoped(&store, B, &t.receiver).await;
+    let before_start = next_task(&store, B).await;
+    assert_eq!(before_start["navigation"], "prepare");
+    assert_eq!(before_start["next_query"]["op"], "work.prepare");
+    assert_eq!(next_task(&store, A).await["navigation"], "held");
+    let mut start = prepared["data"]["guidance"]["action"]["command_base"].clone();
+    assert_eq!(start["op"], "execution.start");
+    start["request_id"] = json!("successor-start");
+    start["args"]["execution_mode"] = json!("caller_managed");
+    store
+        .commands()
+        .execute(TENANT, PROJECT, B, serde_json::from_value(start).unwrap())
+        .await
+        .unwrap();
+    let running = next_task(&store, B).await;
+    assert_eq!(running["navigation"], "resume");
+    assert_eq!(running["suggested_action"], "resume");
+    assert_eq!(running["responsibility"]["owner"], "agent");
+    assert_eq!(next_task(&store, A).await["suggested_action"], "observe");
     let count: i64 = admin
         .query_one("SELECT count(*) FROM awr_team.claims", &[])
         .await
@@ -699,6 +767,13 @@ async fn responsibility_transfer_derives_the_package_and_allows_the_new_owner_to
         .unwrap();
     assert_eq!(accepted["current_responsibility"]["owner"], "receiver");
     assert!(accepted["current_responsibility"]["current_executor"].is_null());
+    let previous = next_task(&store, A).await;
+    assert_eq!(previous["responsibility"]["relation"], "owned_by_other");
+    assert_eq!(previous["suggested_action"], "observe");
+    assert_eq!(
+        next_task(&store, B).await["responsibility"]["relation"],
+        "owned_by_me"
+    );
     let p = scoped(&store, B, &t.receiver).await;
     let claimed = store
         .commands()
@@ -760,6 +835,35 @@ async fn an_inspection_is_bound_to_the_actual_client_not_only_the_member() {
             .unwrap()["receipt"]["data"]["status"],
         "accepted"
     );
+    let other = next_task(&store, NONE).await;
+    assert_eq!(other["responsibility"]["relation"], "owned_by_other");
+    assert_eq!(
+        other["responsibility"]["current_executor_matches_client"],
+        false
+    );
+    assert_eq!(other["suggested_action"], "observe");
+    let p = scoped(&store, NONE, &other_session).await;
+    let denied = store
+        .commands()
+        .execute(
+            TENANT,
+            PROJECT,
+            NONE,
+            command(
+                &p,
+                "wrong-client-claim",
+                "claim.acquire",
+                json!({"session_id":other_session,
+        "expected_session_version":"1","expected_work_version":p["data"]["runtime"]["work_version"],
+        "ttl_seconds":600}),
+            ),
+        )
+        .await;
+    assert!(matches!(denied, Err(PgError::ClaimHeld)), "{denied:?}");
+    let after = scoped(&store, NONE, &other_session).await;
+    assert_eq!(after["data"]["runtime"], p["data"]["runtime"]);
+    assert_eq!(after["data"]["responsibility"], p["data"]["responsibility"]);
+    assert_eq!(next_task(&store, B).await["suggested_action"], "resume");
 }
 
 #[tokio::test]

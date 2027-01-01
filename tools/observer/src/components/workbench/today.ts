@@ -68,7 +68,25 @@ function nextStep(task: DerivedTask, raw: OverviewTask, hint: WorkNextItem | und
     const relation = role?.relation;
     if (!relation || role.member_person_id !== viewer
       || (hint.definition_state && hint.definition_state !== 'enabled')
-      || (task.owner && !mine) || relation === 'assigned_to_other' || relation === 'owned_by_other') return null;
+      || relation === 'assigned_to_other' || relation === 'owned_by_other') return null;
+    const matchesClient = role.coordination_allowed_advisory === true && role.current_executor_matches_client === true;
+    const canResume = matchesClient && hint.dependency_blocked === false && (hint.navigation === 'prepare' || hint.navigation === 'resume');
+    if (relation === 'executing_for_other') {
+      // An execution handoff leaves ownership with the original person.
+      if (!matchesClient || role.pending !== null || !task.owner?.id || mine || task.owner.id !== role.owner
+        || role.current_executor?.person_id !== viewer
+        || !raw.workstreamId || raw.workstreamId !== hint.workstream_id) return null;
+      switch (hint.suggested_action) {
+        case 'resume': return canResume ? 'resume' : null;
+        case 'recovery_required': return hint.navigation === 'recovery_required' ? 'recovery' : null;
+        case 'waiting_dependency': return hint.navigation === 'waiting_dependency' ? 'blocked' : null;
+        case 'waiting_external': return hint.navigation === 'waiting_external' ? 'external' : null;
+        case 'waiting_context': return hint.navigation === 'prepare' ? 'context' : null;
+        case 'waiting_admission': return hint.navigation === 'prepare' ? 'admission' : null;
+        default: return null;
+      }
+    }
+    if (task.owner && !mine) return null;
     const assigned = relation === 'assigned_to_me' || relation === 'owned_by_me';
     if (hint.suggested_action === 'recovery_required' && (mine || assigned)) return 'recovery';
     if (hint.suggested_action === 'handoff_required' && mine) return 'handover';
@@ -76,8 +94,7 @@ function nextStep(task: DerivedTask, raw: OverviewTask, hint: WorkNextItem | und
     if (hint.suggested_action === 'waiting_admission' && (mine || assigned)) return 'admission';
     if (hint.suggested_action === 'waiting_external' && (mine || assigned)) return 'external';
     if (hint.dependency_blocked || hint.suggested_action === 'waiting_dependency') return mine || assigned ? 'blocked' : null;
-    if (hint.dependency_blocked !== false || role.coordination_allowed_advisory !== true
-      || role.current_executor_matches_client !== true || (hint.navigation !== 'prepare' && hint.navigation !== 'resume')) return null;
+    if (!canResume) return null;
     if (hint.suggested_action === 'resume' && (relation === 'owned_by_me'
       || relation === 'pool' && hint.navigation === 'resume')) return 'resume';
     if (hint.navigation !== 'prepare' || hint.state === 'claimed') return null;
@@ -129,7 +146,7 @@ function selectTopPriority(sections: Record<Section, TodayItem[]>): TodayTopPrio
   }
 
   const resumable = sections.continue.find((item) =>
-    item.next === 'resume' || item.next === 'active' || item.next === 'assigned',
+    item.next === 'resume' || item.next === 'assigned',
   );
   if (resumable) {
     return { item: resumable, section: 'continue', reason: 'resume' };
@@ -185,7 +202,13 @@ export function buildToday(projects: TodayProject[]) {
     partial ||= !suggestions?.complete || derived.views.me.metrics[3].count === null
       || [input.tasks, input.decisions, input.handoffs, input.approvals, input.reviewRounds, input.dependencies]
         .some((slice) => slice.coverage !== 'complete');
-    for (const item of current ? suggestions?.items ?? [] : []) {
+    const observing = new Set<string>();
+    for (const item of suggestions?.items ?? []) {
+      // Even a previous handoff is enough to withhold an owner-only fallback.
+      if (item?.responsibility?.relation === 'executed_by_other' && item.responsibility.member_person_id === person) {
+        observing.add(item.work_id);
+      }
+      if (!current) continue;
       if (!item?.work_id || !ids.has(item.work_id) || !item.suggested_action || hints.has(item.work_id)
         || !item.responsibility?.relation || item.responsibility.member_person_id !== person) {
         if (item?.work_id) ambiguous.add(item.work_id);
@@ -203,7 +226,7 @@ export function buildToday(projects: TodayProject[]) {
       const item: TodayItem = {
         key, project, projectName: name, taskId: task?.id ?? null, title: task?.title ?? approval?.title,
         owner: task?.owner?.id === person ? null : task?.owner?.displayName,
-        questions: [], missing: [], next: null, nextAction: raw?.report?.nextAction,
+        questions: [], missing: [], next: null, nextAction: task?.id && observing.has(task.id) ? null : raw?.report?.nextAction,
         reportedAt: raw?.report?.reportedAtUnixMs, savedAt: raw?.lastCheckpointAtUnixMs,
         clockOffset: input.options.nowUnixMs - read.read_at_unix_ms,
       };
@@ -234,6 +257,12 @@ export function buildToday(projects: TodayProject[]) {
     for (const [id, task] of tasks) {
       if (ambiguous.has(id)) continue;
       const raw = facts.get(id)!;
+      if (observing.has(id)) {
+        const hint = hints.get(id);
+        if (hint?.navigation === 'recovery_required' && raw.ownerPersonId === person && hint.responsibility.owner === person
+          && raw.workstreamId && hint.workstream_id === raw.workstreamId) row(task).next = 'recovery';
+        continue;
+      }
       if (current && raw.ownerPersonId === person && followUp(raw.executionHealth)) row(task);
       const next = nextStep(task, raw, hints.get(id), person);
       if (next) {
@@ -289,6 +318,7 @@ export function buildToday(projects: TodayProject[]) {
         continue;
       }
       const kind = event.event_kind;
+      if (observing.has(event.work_id) && (kind === 'wait_review_due' || kind === 'review_returned')) continue;
       if (kind === 'reassessment_required' || kind === 'repeated_return'
         || kind === 'execution_silent' || kind === 'activity_without_progress'
         || kind === 'wait_review_due' || kind === 'reported_ready' || kind === 'review_returned' || kind === 'review_opened' || kind === 'dependency_ready') {
@@ -306,7 +336,7 @@ export function buildToday(projects: TodayProject[]) {
     // A previous read is only on display if this project contributes an older row.
     hasStaleRows ||= rows.size > 0 && status === 'stale' && read.ordering !== 'incomparable';
     for (const item of rows.values()) {
-      const fact = item.taskId ? facts.get(item.taskId) : undefined;
+      const fact = item.taskId && !observing.has(item.taskId) ? facts.get(item.taskId) : undefined;
       if (current && !item.attention && fact?.ownerPersonId === person) item.attention = followUp(fact.executionHealth);
       sections[todaySection(item)].push(item);
     }

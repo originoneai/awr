@@ -390,6 +390,51 @@ describe('project scope selection', () => {
 });
 
 describe('navigation coverage', () => {
+  it.each(['zh-CN', 'en-US'])('shows only the confirmed executor a continuation and preserves the owner in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const input = emptyInput();
+    const responsibility = {
+      relation: 'executing_for_other', member_person_id: 'person-a', owner: 'person-c', pending: null,
+      current_executor: { kind: 'agent_run', person_id: 'person-a', agent_id: 'agent-one' },
+      current_executor_matches_client: true, coordination_allowed_advisory: true,
+    };
+    const hint = { workstream_id: 'sales', navigation: 'prepare', suggested_action: 'resume', dependency_blocked: false, responsibility };
+    const rejected = [
+      ...[
+        { relation: 'owned_by_other' }, { relation: 'assigned_to_other' }, { owner: null }, { owner: 'person-b' },
+        { member_person_id: 'person-b' }, { current_executor: null }, { current_executor: undefined },
+        { pending: { person_id: 'person-b' } }, { pending: undefined },
+        { current_executor: { person_id: 'person-b' } }, { current_executor_matches_client: false },
+        { current_executor_matches_client: undefined }, { coordination_allowed_advisory: false }, { coordination_allowed_advisory: undefined },
+      ].map((change) => ({ ...hint, responsibility: { ...responsibility, ...change } })),
+      { ...hint, workstream_id: 'other' }, { ...hint, navigation: 'observe' }, { ...hint, dependency_blocked: true },
+      { ...hint, suggested_action: 'try_claim' }, { ...hint, suggested_action: 'observe' },
+    ];
+    const items = [
+      { ...hint, work_id: 'catalog' }, { ...hint, work_id: 'pricing', navigation: 'resume', state: 'claimed' },
+      { ...hint, work_id: 'unowned' },
+      { ...hint, work_id: 'mine', responsibility: { ...responsibility, owner: 'person-a' } },
+      ...rejected.map((item, index) => ({ ...item, work_id: 'other-' + index })),
+    ];
+    input.tasks = { coverage: 'complete', items: items.map(({ work_id }, index) => ({
+      id: work_id, workstreamId: 'sales', ownerPersonId: work_id === 'unowned' ? null : work_id === 'mine' ? 'person-a' : 'person-c',
+      title: ['Check catalog', 'Check pricing'][index] ?? 'Other work',
+    })) };
+    stubFetch({
+      '/api/team/projects': { ok: true, projects: [PROJECT] },
+      '/api/team/overview-model': responseFor(input),
+      '/api/team/read': suggestions({ items }),
+    });
+    renderWorkbench();
+    expect(await screen.findByText('Check catalog')).toBeTruthy();
+    expect(screen.getByText('Check pricing')).toBeTruthy();
+    expect(screen.getAllByText(i18n.t('workbench.today.next.resume'))).toHaveLength(2);
+    expect(screen.getAllByText(i18n.t('workbench.today.owner', { name: 'Owner Three' }))).toHaveLength(2);
+    expect(screen.queryByText('Other work')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/executing_for_other|current_executor|person-[ac]|agent-one/);
+  });
+
   it.each(['zh-CN', 'en-US'])('shows one scoped escalation per task and ignores earlier contracts in %s', async (language) => {
     await i18n.changeLanguage(language);
     const input = emptyInput();

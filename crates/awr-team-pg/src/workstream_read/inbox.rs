@@ -1,6 +1,7 @@
 //! Current actionable conditions, projected from durable facts without a second ledger.
 use super::*;
 use crate::workstream_command::reopen::LAST_REOPEN_SQL;
+use crate::workstream_command::task_intake::continuation;
 use awr_team::Action;
 use awr_team::delivery::{DeliveryEnvelope, DeliveryRecord};
 
@@ -540,10 +541,8 @@ fn select(
     let relation = data["responsibility"]["relation"]
         .as_str()
         .unwrap_or("unknown");
-    let own = matches!(
-        relation,
-        "assigned_to_me" | "owned_by_me" | "handoff_required"
-    );
+    let continuing = continuation(&data["responsibility"]);
+    let own = continuing || matches!(relation, "assigned_to_me" | "handoff_required");
     let involved = supervisor || reviewer || deliverer || (developer && own);
     let retired = c["candidate"]["current"] == false && c["candidate"]["retired_by_reopen"] == true;
     let execution = super::guidance::session_execution(data);
@@ -662,7 +661,7 @@ fn select(
             "the recorded round is no longer approved",
             "review.inspect",
             if developer
-                && relation == "owned_by_me"
+                && continuing
                 && data["responsibility"]["current_executor_matches_client"] == true
                 && c["review"]["state"] == "rejected"
                 && (c["review"]["current_candidate"] == true
@@ -703,7 +702,7 @@ fn select(
         && (c["candidate"].is_null()
             || retired
                 && dependencies_ready
-                && relation == "owned_by_me"
+                && continuing
                 && data["responsibility"]["current_executor_matches_client"] == true
                 && data["claim"]["lease_live"] == true
                 && execution["owned_by_client"] == true

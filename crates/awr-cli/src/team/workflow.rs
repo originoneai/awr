@@ -740,6 +740,27 @@ pub(super) fn submit_team_checkpoint(
     Ok(remote_response)
 }
 
+fn can_continue_execution(r: &Value) -> bool {
+    if r["current_executor_matches_client"] != true {
+        return false;
+    }
+    match r["relation"].as_str() {
+        Some("owned_by_me") => true,
+        Some("executing_for_other") => {
+            let (Some(member), Some(owner)) = (r["member_person_id"].as_str(), r["owner"].as_str())
+            else {
+                return false;
+            };
+            !member.trim().is_empty()
+                && !owner.trim().is_empty()
+                && owner != member
+                && r["current_executor"]["person_id"] == member
+                && r["pending"].is_null()
+        }
+        _ => false,
+    }
+}
+
 fn valid_execution_path(path: &str) -> bool {
     path.len() <= 4096
         && !path.contains(['\\', ':'])
@@ -2702,6 +2723,38 @@ mod tests {
         r
     }
 
+    fn execution_handoff() -> Value {
+        let mut r = responsibility("executing_for_other");
+        r["owner"] = json!("bob");
+        r["current_executor"] = json!({"kind":"agent_run","person_id":"alice",
+            "agent_id":"dev","binding_id":"binding-a"});
+        r
+    }
+
+    fn invalid_execution_handoffs() -> impl Iterator<Item = Value> {
+        [
+            ("relation", json!("owned_by_other")),
+            ("current_executor", Value::Null),
+            (
+                "current_executor",
+                json!({"kind":"person","person_id":"bob"}),
+            ),
+            ("member_person_id", Value::Null),
+            ("owner", Value::Null),
+            ("owner", json!(" ")),
+            ("owner", json!("alice")),
+            ("pending", json!({"person_id":"alice"})),
+            ("current_executor_matches_client", json!(false)),
+            ("coordination_allowed_advisory", json!(false)),
+        ]
+        .into_iter()
+        .map(|(key, value)| {
+            let mut r = execution_handoff();
+            r[key] = value;
+            r
+        })
+    }
+
     fn candidate(work: &str, relation: &str) -> Value {
         json!({"work_id":work,"workstream_id":WS_ID,"navigation":"prepare",
             "responsibility":responsibility(relation)})
@@ -2863,6 +2916,54 @@ mod tests {
         assert_eq!(reqs[1]["work_id"], "previous");
         assert!(extract_session_version(&json!({"data":{"items":[{"session_id":"other","state":"active","session_version":"7"}]}}),Some("mine")).is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickup_reclaims_a_handoff_only_for_the_current_executor() {
+        let mut page = navigation(vec![], None);
+        page["data"]["resume"] = json!([{"work_id":"previous","workstream_id":WS_ID,
+            "session_id":"mine","session_version":"9"}]);
+        let mut snapshot = resume_snapshot();
+        snapshot["data"]["guidance"]["action"]["op"] = json!("claim.acquire");
+        snapshot["data"]["runtime"] = json!({"state":"unclaimed","work_version":"8"});
+        for responsibility in
+            std::iter::once(execution_handoff()).chain(invalid_execution_handoffs())
+        {
+            let valid = responsibility == execution_handoff();
+            snapshot["data"]["responsibility"] = responsibility;
+            let mut prepare = snapshot.clone();
+            let data = prepare["data"].as_object_mut().unwrap();
+            data.remove("snapshot");
+            data.remove("observation");
+            let mut replies = vec![page.to_string(), snapshot.to_string(), prepare.to_string()];
+            if valid {
+                replies.push(
+                    json!({"receipt":{"op":"claim.acquire","request_id":"req-pick-claim",
+                    "data":{"claim_id":"next-claim","session_id":"mine"}}})
+                    .to_string(),
+                );
+            }
+            let (url, server) = spawn_mock_team(replies);
+            let dir = setup_bound_project(&url);
+            let result = run_pickup(&dir, &pickup_args(), true);
+            if valid {
+                result.unwrap();
+                let sent = server.join().unwrap();
+                assert_valid_envelope(&sent[3], "claim.acquire", "previous");
+                assert_eq!(
+                    sent[3]["args"],
+                    json!({"session_id":"mine","expected_session_version":"9",
+                    "expected_work_version":"8","ttl_seconds":DEFAULT_CLAIM_TTL_SECONDS})
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(CliFailure::Local(Error::SourceConflict(_)))
+                ));
+                assert_eq!(server.join().unwrap().len(), 3);
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

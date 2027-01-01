@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Intake {
-    Owned,
+    Continuation,
     Assignment,
     Pool,
 }
@@ -18,8 +18,10 @@ impl Intake {
         if r["coordination_allowed_advisory"] != true {
             return None;
         }
+        if can_continue_execution(r) {
+            return Some(Self::Continuation);
+        }
         match r["relation"].as_str()? {
-            "owned_by_me" if r["current_executor_matches_client"] == true => Some(Self::Owned),
             "assigned_to_me"
                 if r["pending"]["person_id"].is_string()
                     && r["pending"]["person_id"] == r["member_person_id"]
@@ -39,7 +41,7 @@ impl Intake {
 
     fn command(self) -> &'static str {
         match self {
-            Self::Owned => "claim.acquire",
+            Self::Continuation => "claim.acquire",
             Self::Assignment => "task.accept_assignment",
             Self::Pool => "task.claim_available",
         }
@@ -52,7 +54,7 @@ impl Intake {
         let kind = Self::from_responsibility(&item["responsibility"])?;
         // Older coordinators return responsibility but no suggested_action.
         let expected = match kind {
-            Self::Owned => "resume",
+            Self::Continuation => "resume",
             Self::Assignment => "accept_assignment",
             Self::Pool => "try_claim",
         };
@@ -298,7 +300,7 @@ fn take_command(
     let mut args = json!({"session_id":sid,"expected_session_version":version,
         "expected_work_version":prepared.work_version, "ttl_seconds":DEFAULT_CLAIM_TTL_SECONDS});
     let r = &data["responsibility"];
-    if kind != Intake::Owned {
+    if kind != Intake::Continuation {
         args["expected_responsibility_version"] =
             json!(string_or_u64_at(r, "/version").ok_or_else(conflict)?);
     }
@@ -631,6 +633,11 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
             _ if args.dry_run => "Preview only",
             Some("task.accept_assignment") => "Accepted assignment",
             Some("task.claim_available") => "Claimed available work",
+            Some("claim.acquire")
+                if data["responsibility"]["relation"] == "executing_for_other" =>
+            {
+                "Resumed the handed-off work"
+            }
             Some("claim.acquire") => "Reclaimed your work",
             _ => "Found your previous session",
         };
