@@ -1041,6 +1041,8 @@ async fn rejected_completion_has_http_mcp_parity_and_never_completes_work() {
         assert_eq!(http.status(), reqwest::StatusCode::CONFLICT, "{code}");
         let body = http.json::<Value>().await.unwrap();
         assert_eq!(body["code"], code);
+        assert!(body.get("request_reserved").is_none());
+        assert!(body.get("reservation_scope").is_none());
         assert!(body["next_step"].as_str().unwrap().len() > 0);
         assert!(body.to_string().len() < 700);
 
@@ -1082,6 +1084,13 @@ async fn numeric_command_versions_are_rejected_without_mutation_and_strings_succ
             "expected_work_version":"0","ttl_seconds":60}),
     ))
     .unwrap();
+    let post = |token: &str, input: &Value| {
+        http()
+            .post(format!("{}/one/command", server.url))
+            .bearer_auth(token)
+            .json(input)
+            .send()
+    };
     let counts_sql = "SELECT (SELECT count(*) FROM awr_team.claims),
         (SELECT count(*) FROM awr_team.operations),
         (SELECT count(*) FROM awr_team.checkpoints),
@@ -1098,8 +1107,13 @@ async fn numeric_command_versions_are_rejected_without_mutation_and_strings_succ
         } else {
             invalid[field] = json!(number);
         }
+        let response = post(A, &invalid).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         let error = call(&client, "awr_team_command", invalid, true).await;
+        assert_eq!(response.json::<Value>().await.unwrap(), error);
         assert_eq!(error["code"], "InvalidInput");
+        assert_eq!(error["request_reserved"], false, "{field}");
+        assert_eq!(error["reservation_scope"], "this_attempt");
         assert_eq!(error["message"], "command fields or bounds are invalid");
         assert!(
             error["next_step"]
@@ -1129,9 +1143,39 @@ async fn numeric_command_versions_are_rejected_without_mutation_and_strings_succ
             before["project_revision"]
         );
     }
-    let receipt = call(&client, "awr_team_command", request, false).await;
+    let denied = post(B, &request).await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied: Value = denied.json().await.unwrap();
+    assert_eq!(denied["code"], "Forbidden");
+    assert!(denied.get("request_reserved").is_none());
+    assert!(denied.get("reservation_scope").is_none());
+
+    let receipt = call(&client, "awr_team_command", request.clone(), false).await;
     assert_eq!(receipt["receipt"]["data"]["state"], "active");
     assert_eq!(receipt["replayed"], false);
+    assert!(receipt.get("request_reserved").is_none());
+    assert!(receipt.get("reservation_scope").is_none());
+    let committed = command_state(&admin).await;
+
+    // A malformed retry did not reserve this call. The original receipt still exists.
+    let mut invalid = request.clone();
+    invalid["args"]["expected_work_version"] = json!(0);
+    let response = post(A, &invalid).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "InvalidInput");
+    assert_eq!(error["request_reserved"], false);
+    assert_eq!(error["reservation_scope"], "this_attempt");
+    assert_eq!(command_state(&admin).await, committed);
+
+    let response = post(A, &request).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let replay: Value = response.json().await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["receipt"], receipt["receipt"]);
+    assert!(replay.get("request_reserved").is_none());
+    assert!(replay.get("reservation_scope").is_none());
+    assert_eq!(command_state(&admin).await, committed);
     client.cancel().await.unwrap();
 }
 
@@ -1407,6 +1451,8 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
         assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         assert_eq!(mcp, response.json::<Value>().await.unwrap());
         assert_eq!(mcp["code"], "InvalidInput");
+        assert!(mcp.get("request_reserved").is_none());
+        assert!(mcp.get("reservation_scope").is_none());
         assert_eq!(mcp["invalid_field"], format!("/{field}"));
         assert_eq!(mcp["constraint"], constraint);
         assert!(!mcp["action_guidance"]["basis"].is_null());
@@ -1425,6 +1471,8 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let mut http: Value = response.json().await.unwrap();
+        assert!(http.get("request_reserved").is_none());
+        assert!(http.get("reservation_scope").is_none());
         // The HTTP and MCP reads are separate transactions; each list item's
         // per-read summary as-of times are their own measurement, so zero those
         // before comparing the payloads.

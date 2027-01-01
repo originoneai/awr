@@ -2358,6 +2358,7 @@ impl ServerHandler for Endpoint {
             "awr_team_command" | "awr_team_update_record"
         );
         let mut rejected_publish = None;
+        let mut rejected_input = false;
         let segmented = request.name == "awr_team_query" && args["op"] == "artifact.segment";
         let result = tokio::time::timeout_at(access.deadline, super::audited(&self.state, &self.project, &access.bearer, &action, work.as_deref(), async {
             match request.name.as_ref() {
@@ -2378,15 +2379,17 @@ impl ServerHandler for Endpoint {
                 }
                 "awr_team_command" => {
                     let c: WorkstreamCommand = serde_json::from_value(args)
-                        .map_err(|_| PgError::invalid_command_fields())?;
+                        .map_err(|_| PgError::invalid_command_fields())
+                        .inspect_err(|_| rejected_input = true)?;
                     self.state
                         .commands
-                        .execute(
+                        .prepare_dispatch(
                             &self.project.tenant_id,
                             &self.project.project_id,
                             &access.bearer,
                             c,
                         )
+                        .inspect_err(|_| rejected_input = true)?
                         .await
                 }
                 "awr_team_update_record" => {
@@ -2693,6 +2696,9 @@ impl ServerHandler for Endpoint {
                 };
                 if let Some(input) = diagnostic_input {
                     add_input_diagnostic(&mut value, &input, write);
+                }
+                if rejected_input {
+                    super::mark_rejected_command_input(&mut value);
                 }
                 if let Some(input) = rejected_publish {
                     input_diagnostics::add_publish_decode_diagnostic(&mut value, &input);

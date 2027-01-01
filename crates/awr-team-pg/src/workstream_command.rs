@@ -838,10 +838,35 @@ impl WorkstreamCommandStore {
         bearer: &str,
         command: WorkstreamCommand,
     ) -> PgResult<Value> {
+        self.prepare_dispatch(tenant, project, bearer, command)?
+            .await
+    }
+
+    /// Validate the wire input before any operation lookup or reservation.
+    /// Only a synchronous error here rules out a reservation by this attempt.
+    /// Polling the returned future performs the normal authorization and execution.
+    pub fn prepare_dispatch<'a>(
+        &'a self,
+        tenant: &'a str,
+        project: &'a str,
+        bearer: &'a str,
+        command: WorkstreamCommand,
+    ) -> PgResult<impl Future<Output = PgResult<Value>> + 'a> {
         let action = command.action()?;
         if serde_json::to_vec(&command).map_err(|_| invalid())?.len() > 65536 {
             return Err(invalid());
         }
+        Ok(self.dispatch(tenant, project, bearer, command, action))
+    }
+
+    async fn dispatch(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        command: WorkstreamCommand,
+        action: Action,
+    ) -> PgResult<Value> {
         let action =
             match action {
                 Action::Delivery(action) => {
