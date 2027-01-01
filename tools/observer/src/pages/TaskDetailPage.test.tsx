@@ -1662,6 +1662,195 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     execution_id: 'run-1', claim_id: releasedClaim.id, state: 'succeeded', effects_settled: true, recovery_blocked: false,
   };
 
+  const elapsedExecution = {
+    ...settledExecution, fence: '2', work_id: 'T-200', session_id: 's1', contract_hash: 'c1', contract_matches_current: true,
+    lease_live: false, epoch_matches_current: true, previous_epoch_review_required: false, terminal_reported: true,
+  };
+  const elapsedRuntime = { state: 'claimed', last_fence: '2', recovery_blocked: false };
+  const elapsedRecovery = {
+    expired_claim: true, unsettled_execution: false, claim_binding_changed: false, unknown_resource: false,
+  };
+
+  it.each([
+    { language: 'zh-CN', measured: true, formal: false },
+    { language: 'en-US', measured: false, formal: false },
+    { language: 'zh-CN', measured: true, formal: true },
+  ])('preserves the repository approval policy after a settled lease expires ($language, formal=$formal)', async ({
+    language, measured, formal,
+  }) => {
+    await i18n.changeLanguage(language);
+    reviewedTask({
+      measured, runtimeState: 'claimed', facts: simulatedFacts,
+      publishedContract: formal ? { ...workspaceContract, required_completion_stages: ['approved', 'merged'] } : workspaceContract,
+      collaboration: { ...repositoryRoute, claim_present: true, recovery: elapsedRecovery },
+      observationOverrides: { runtime: elapsedRuntime, claim: null, execution: elapsedExecution },
+    });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect.soft(focus.querySelector('.task-focus-instruction')?.textContent).toBe(i18n.t(formal
+      ? 'plan.detail.focus.afterReview.approvalAndMerge' : 'plan.detail.focus.afterReview.merge'));
+    expect(container.textContent).not.toContain(i18n.t('inbox.page.recovery'));
+  });
+
+  it.each([
+    { execution: null },
+    { claim: undefined },
+    { runtime: { ...elapsedRuntime, last_fence: '3' } },
+    { runtime: { ...elapsedRuntime, last_fence: undefined } },
+    { execution: { ...elapsedExecution, work_id: 'other' } },
+    { execution: { ...elapsedExecution, contract_hash: 'other' } },
+    { execution: { ...elapsedExecution, lease_live: true } },
+    { execution: { ...elapsedExecution, fence: undefined } },
+    { execution: { ...elapsedExecution, state: 'unknown' } },
+    { execution: { ...elapsedExecution, effects_settled: false } },
+    { execution: { ...elapsedExecution, terminal_reported: false } },
+    { execution: { ...elapsedExecution, contract_matches_current: false } },
+    { execution: { ...elapsedExecution, epoch_matches_current: false } },
+    { execution: { ...elapsedExecution, previous_epoch_review_required: true } },
+    { execution: { ...elapsedExecution, claim_id: null } },
+    { claim: { ...releasedClaim, state: 'active', id: 'different-claim' } },
+    { recovery: { claim_binding_changed: true } },
+    { recovery: { unsettled_execution: true } },
+    { recovery: { unknown_resource: true } },
+    { recovery: { claim_binding_changed: undefined } },
+  ])('retains the recovery warning for unconfirmed settlement after expiry %o', async ({ recovery, ...change }) => {
+    reviewedTask({
+      measured: true, runtimeState: 'claimed', facts: simulatedFacts, publishedContract: workspaceContract,
+      collaboration: { ...repositoryRoute, claim_present: true, recovery: { ...elapsedRecovery, ...recovery } },
+      observationOverrides: { runtime: elapsedRuntime, claim: null, execution: elapsedExecution, ...change },
+    });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(container.textContent).toContain(i18n.t('inbox.page.recovery'));
+    expect(focus.querySelector('.task-focus-instruction')?.textContent).not.toBe(i18n.t('plan.detail.focus.afterReview.merge'));
+  });
+
+  it('does not disclose the next repository step when progress is restricted after expiry', async () => {
+    reviewedTask({
+      measured: true, runtimeState: 'claimed', facts: simulatedFacts, publishedContract: workspaceContract,
+      collaboration: { ...repositoryRoute, claim_present: true, recovery: elapsedRecovery },
+      observationOverrides: { runtime: elapsedRuntime, claim: null, execution: elapsedExecution, missing: { progress: 'permission_restricted' } },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.merge'));
+  });
+
+  it.each([
+    ['progressing', 'recent_progress_report', NOW - 25, false, true],
+    ['unknown', 'no_live_claim', NOW - 25, false, true],
+    ['progressing', 'recent_progress_report', NOW - 75, false, true],
+    ['unknown', 'no_live_claim', NOW - 75, false, true],
+    ['unknown', 'clock_mismatch', NOW - 25, false, false],
+    ['progressing', 'recent_progress_report', NOW - 25, true, false],
+    ['progressing', 'recent_progress_report', NOW + 1, false, false],
+  ] as const)('checks reviewer progress separately from the approved version (%s, %s, %s, blocked=%s)', async (
+    state, reason, stamp, blocked, visible,
+  ) => {
+    const health = { state, reason, needs_attention: false, wait_review_due: false };
+    const model = reviewedTask({
+      measured: true, facts: simulatedFacts, publishedContract: workspaceContract,
+      approval: { reviewer_actor_id: 'reviewer' },
+      collaboration: { ...repositoryRoute, claim_present: true, recovery: elapsedRecovery },
+      observationOverrides: {
+        runtime: elapsedRuntime, claim: null, execution: elapsedExecution, execution_health: health,
+        session: { id: 's2', state: 'active' },
+        progress: { phase: 'reviewing', origin: { session_id: 's2', actor_id: 'reviewer' },
+          checkpoint_id: 'decision', contract_matches_current: true, reported_at_unix_ms: stamp,
+          blockers: blocked ? ['Confirm the transfer'] : [] },
+        structured_waits: { ...nextWait, reported_at_unix_ms: stamp, checkpoint_id: 'decision', items: [] },
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      phase: 'reviewing', executionHealth: health, report: { completed: false, reportedAtUnixMs: stamp },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent?.includes(i18n.t('plan.detail.focus.afterReview.merge'))).toBe(visible);
+  });
+
+  it.each([true, false])('retains the approval alongside only an earlier submission wait (earlier=%s)', async earlier => {
+    reviewedTask({
+      measured: true, facts: simulatedFacts, publishedContract: workspaceContract,
+      collaboration: { ...repositoryRoute, claim_present: true, recovery: elapsedRecovery },
+      observationOverrides: { runtime: elapsedRuntime, claim: null, execution: elapsedExecution,
+        reporting: { stale_after_ms: 900_000 },
+        structured_waits: earlier ? { ...nextWait, checkpoint_id: 'submission', reported_at_unix_ms: NOW - 100 } : nextWait },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const wait = await screen.findByTestId('work-structured-waits');
+    expect(wait.textContent).toContain(nextWait.items[0].what);
+    expect(wait.textContent).toContain(i18n.t(earlier ? 'plan.detail.reportedWaits' : 'plan.detail.waitsTitle'));
+    const focus = screen.queryByTestId('task-focus');
+    if (earlier) expect(focus?.textContent).toContain(i18n.t('plan.detail.focus.afterReview.merge'));
+    else expect(focus).toBeNull();
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect((await screen.findByTestId('work-structured-waits')).textContent)
+      .toContain(i18n.t(earlier ? 'plan.detail.reportedWaits' : 'plan.detail.waitsTitle'));
+  });
+
+  function previousDependency(change: Record<string, unknown> = {}) {
+    const stamp = { checkpoint_id: 'stock-check', reported_at_unix_ms: NOW - 100, contract_matches_current: true };
+    const phase = 'waiting_dependency';
+    const executionHealth = { state: 'waiting', reason: 'structured_wait', needs_attention: false,
+      wait_review_due: false, wait_since_unix_ms: NOW - 300, report_stale: true, lease_live: false };
+    const model = restrictedActivity(true, {
+      executionHealth,
+      observationOverrides: {
+        runtime: elapsedRuntime, execution: elapsedExecution, waiting_user: false,
+        claim: { ...releasedClaim, state: 'active' },
+        collaboration: { claim_present: true, facts_truncated: false, recovery: elapsedRecovery },
+        progress: { ...stamp, phase, origin: { session_id: 's1' }, reported_contract_hash: 'c1',
+          stale: true, summary: '已整理订单', next_action: '请等仓库发货' },
+        structured_waits: { ...nextWait, ...stamp },
+        ...change,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      phase, executionHealth, report: { completed: false, stale: true, reportedAtUnixMs: stamp.reported_at_unix_ms },
+    });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('explains how to resume after an earlier wait without claiming it is current in %s', async language => {
+    await i18n.changeLanguage(language);
+    const model = previousDependency();
+    if (language === 'zh-CN') {
+      Object.assign(model.input.activity, { coverage: 'complete', items: [], reason: undefined });
+      model.freshness.authoritative.status = 'measured';
+    }
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.attemptEnded'));
+    expect(focus.querySelector('.task-focus-instruction')?.textContent).toBe(i18n.t('plan.detail.focus.checkDependency'));
+    expect(container.textContent).not.toContain(i18n.t('inbox.page.recovery'));
+    expect(container.textContent).not.toContain('请等仓库发货');
+    expect(screen.queryByTestId('work-structured-waits')).toBeNull();
+  });
+
+  it.each([
+    { waiting_user: true },
+    { execution: { ...elapsedExecution, session_id: 'another-session' } },
+    { runtime: { ...elapsedRuntime, last_fence: '3' } },
+    { missing: { progress: 'permission_restricted' } },
+  ])('does not suggest resuming an unconfirmed or inaccessible wait %o', async change => {
+    previousDependency(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.checkDependency'));
+  });
+
+  it.each([{ structured_waits: nextWait }, { progress: null }])(
+    'keeps a separately confirmed wait ahead of a previous dependency %o', async change => {
+      previousDependency(change);
+      const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+      expect((await screen.findByTestId('work-structured-waits')).textContent).toContain('Confirm the settlement date');
+      expect(container.textContent).not.toContain(i18n.t('plan.detail.focus.checkDependency'));
+    },
+  );
+
   it('follows a current reviewed version after its executor has released the work', async () => {
     const model = reviewedTask({
       measured: true, runtimeState: 'unclaimed', publishedContract: workspaceContract,

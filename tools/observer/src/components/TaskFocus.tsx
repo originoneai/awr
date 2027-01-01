@@ -18,6 +18,7 @@ export interface TaskFocusFacts {
   status: DerivedTaskStatus;
   awaitingProgress: boolean;
   unstarted?: boolean;
+  previousDependency?: boolean;
   reviewDecisionAtUnixMs?: number | null;
   reviewed?: {
     state: 'approved' | 'rejected';
@@ -130,12 +131,15 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   const rejection = closed || unavailable ? null : facts.integrationRejection;
   const reviewed = closed || unavailable || rejection || returned || primary || attention
     || facts.reviewed?.state !== 'approved' ? null : facts.reviewed;
+  const previousDependency = facts.previousDependency && !unavailable && !closed && !primary && !attention
+    && !reviewed && !rejection && status === 'unknown';
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
     : rejection ? rejection
     : attention && !primary && !returned ? t(`followUp.${attention}`)
     : reviewed ? t(reviewed.simulated ? 'plan.detail.focus.simulatedReviewPassed' : 'plan.detail.focus.reviewPassed')
     : awaiting ? t('plan.detail.focus.awaitingPickup', { who: name })
     : pickedUp ? t('display.pickup.meaning')
+    : previousDependency ? t('plan.detail.focus.attemptEnded')
     : status === 'unknown' ? t('plan.detail.focus.unknown')
     : status === 'claimed' ? t('plan.detail.focus.unverified')
     : status === 'stalled' ? t('plan.detail.focus.stalled')
@@ -173,6 +177,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
       >
         {primary?.title ?? hoistedReturnHeadline ?? primary?.label ?? label}
       </h2>
+      {previousDependency ? <p className="task-focus-instruction">{t('plan.detail.focus.checkDependency')}</p> : null}
       {reviewed?.next ? <p className="task-focus-instruction">{t(`plan.detail.focus.afterReview.${reviewed.next}`)}</p> : null}
       {returnReason && !hoistedReturnHeadline ? (
         <p className="task-focus-instruction" data-testid="task-focus-return-reason">{returnReason}</p>

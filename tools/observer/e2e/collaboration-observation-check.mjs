@@ -31,15 +31,16 @@ const handoff = { handoff_id: id('B'), kind: 'execution', effective_status: 'exp
 
 await runBrowserCheck(root, evidence, async ({ page, language, width, baseUrl }) => {
   const reads = [];
-  let changed = false, denied = false, missingReport = null;
+  let changed = false, denied = false, currentSnapshot = snapshot;
+  const slices = {};
   await mockObservation(page, overview, {
+    slices,
     read(query) {
       reads.push(query);
       let data;
       if (query.op === 'work.snapshot') {
         assert.equal(query.work_id, work);
-        data = missingReport ? { ...snapshot, observation: { ...snapshot.observation,
-          progress: null, missing: { progress: missingReport } } } : snapshot;
+        data = currentSnapshot;
       } else if (query.op === 'handoff.list') data = { items: [handoff], total: 1, next_cursor: null, as_of: { at_unix_ms: at } };
       else if (query.op === 'dependencies.list') {
         const current = changed ? { ...version, receipt_id: id('C') } : version;
@@ -58,7 +59,8 @@ await runBrowserCheck(root, evidence, async ({ page, language, width, baseUrl })
   async function checkSurface() {
     assert.equal(await page.locator('details,[data-testid="technical-details"]').count(), 0);
     return checkProductSurface(page, width, [work, provider, stream, digest, version.receipt_id, id('C'),
-      id('6'), id('7'), id('8'), id('9'), id('A'), id('B'), 'not_reported_by_client',
+      id('6'), id('7'), id('8'), id('9'), id('A'), id('B'), id('D'), id('E'), id('F'), 'not_reported_by_client',
+      'expired_claim', 'unknown_resource', 'effects_settled', 'no_live_claim',
       'contract_hash', 'current_contract', 'lease_live', 'private-upstream-diagnostic', 'permission_restricted']);
   }
 
@@ -103,7 +105,8 @@ await runBrowserCheck(root, evidence, async ({ page, language, width, baseUrl })
     ['permission_restricted', unavailable, absent],
     ['not_reported_by_client', absent, unavailable],
   ]) {
-    missingReport = reason;
+    currentSnapshot = { ...snapshot, observation: { ...snapshot.observation,
+      progress: null, missing: { progress: reason } } };
     await page.reload();
     await collaboration.click();
     await people.getByText(expected, { exact: true }).waitFor();
@@ -111,7 +114,60 @@ await runBrowserCheck(root, evidence, async ({ page, language, width, baseUrl })
     assert.equal(await people.getByText('Review assistant').count(), 0);
     await checkSurface();
   }
+  // Only an independent recovery signal should require checking this settled attempt.
+  const warning = page.getByText(language === 'zh-CN'
+    ? '这项工作的执行情况需要核实。请让助手先查上次执行的结果，再决定是否继续。'
+    : 'Ask your assistant to check the outcome of the last attempt before continuing this work.', { exact: true });
+  const leaseChecks = [];
+  for (const unknownResource of [true, false]) {
+    const runtime = { state: 'claimed', last_fence: '2', recovery_blocked: false };
+    currentSnapshot = { ...snapshot, runtime, observation: { ...snapshot.observation, runtime, claim: null,
+      work_id: work, workstream_id: stream, contract_hash: digest,
+      execution_health: { state: 'unknown', reason: 'no_live_claim', needs_attention: false, wait_review_due: false },
+      execution: { execution_id: id('D'), fence: '2', session_id: id('E'), work_id: work, claim_id: id('A'), contract_hash: digest,
+        contract_matches_current: true, epoch_matches_current: true, previous_epoch_review_required: false,
+        state: 'succeeded', recovery_blocked: false, effects_settled: true, terminal_reported: true, lease_live: false },
+      collaboration: { claim_present: true, facts_truncated: false, recovery: { expired_claim: true, claim_binding_changed: false,
+        unsettled_execution: false, unknown_resource: unknownResource } },
+    } };
+    await page.goto(`${baseUrl}/tasks/${work}?scope=demo`);
+    await page.getByTestId('task-focus').waitFor();
+    const recoveryVisible = await warning.isVisible();
+    await checkSurface();
+    const screenshot = path.join(evidence, `obs005-${unknownResource ? 'recovery' : 'settled'}-${language}-${width}.png`);
+    await page.screenshot({ path: screenshot, fullPage: true, animations: 'disabled' });
+    assert.equal(recoveryVisible, unknownResource, 'Recovery warning must reflect unresolved resources');
+    leaseChecks.push({ recovery_visible: recoveryVisible, screenshot });
+  }
+  const phase = 'waiting_dependency';
+  const reportedAtUnixMs = at - 3_600_000;
+  const executionHealth = { state: 'waiting', reason: 'structured_wait', report_stale: true,
+    needs_attention: false, wait_review_due: false, wait_since_unix_ms: reportedAtUnixMs };
+  const stamp = { checkpoint_id: id('F'), contract_matches_current: true, reported_at_unix_ms: reportedAtUnixMs };
+  slices.tasks = [{ id: work, title: overview.works[0].title, projectId: 'demo', workstreamId: stream,
+    contractHash: digest, runtimeState: 'claimed', started: true, phase, executionHealth,
+    report: { completed: false, stale: true, reportedAtUnixMs } }];
+  Object.assign(currentSnapshot.observation, {
+    execution_health: executionHealth, waiting_user: false,
+    claim: { id: id('A'), state: 'active', lease_live: false, epoch_matches_current: true },
+    progress: { ...stamp, phase, origin: { session_id: id('E') }, reported_contract_hash: digest,
+      stale: true, summary: 'Customer filters are ready', next_action: 'Wait for yesterday’s version' },
+    structured_waits: { ...stamp, status: 'provided', items: [{ waiting_on: { kind: 'person', name: 'Lin Chen' },
+      what: 'Deliver the customer API', since_unix_ms: reportedAtUnixMs, release_condition: 'Version confirmed' }] },
+  });
+  await page.reload();
+  const focus = page.getByTestId('task-focus');
+  await focus.getByText(language === 'zh-CN' ? '上轮工作已结束，任务尚未完成'
+    : 'The last run ended. This task is still open.', { exact: true }).waitFor();
+  assert.match(await focus.innerText(), language === 'zh-CN' ? /核对最新交付版本/ : /check the latest delivery/);
+  assert.equal(await warning.count(), 0);
+  assert.equal(await page.getByText('Wait for yesterday’s version').count(), 0);
+  assert.equal(await page.getByTestId('work-structured-waits').count(), 0);
+  await checkSurface();
+  const resumeShot = path.join(evidence, `obs005-resume-${language}-${width}.png`);
+  await page.screenshot({ path: resumeShot, fullPage: true, animations: 'disabled' });
   assert.ok(reads.every(query => ['dependencies.list', 'work.snapshot', 'handoff.list'].includes(query.op)));
   return { document_width: documentWidth, dependency_screenshot: dependencyShot,
-    responsibility_screenshot: responsibilityShot, version_change_observed: true, denial_stays_local: true, report_visibility_checked: true, read_count: reads.length };
+    responsibility_screenshot: responsibilityShot, version_change_observed: true, denial_stays_local: true,
+    report_visibility_checked: true, resume_screenshot: resumeShot, lease_checks: leaseChecks, read_count: reads.length };
 });
